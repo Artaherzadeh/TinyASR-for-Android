@@ -40,14 +40,15 @@ impl<'m> Transcription<'m> {
     pub fn new(m: &'m Models, audio: &[f32], langs: &[&str], beam: usize) -> Transcription<'m> {
         let mut a = audio.to_vec();
         a.resize(a.len().div_ceil(FR as usize) * FR as usize, 0.0);
-        // speech flags per 40 ms frame, from p > 0.5 until p < 0.35 (as live)
+        // speech flags per 40 ms frame, from p > vad_on until p <= vad_off (as live)
+        let (vad_on, vad_off) = (m.asr.vad_on, m.asr.vad_off);
         let mut vf = Vec::with_capacity(a.len() / FR as usize);
         let (mut st, mut on, mut done) = (VadState::new(), false, 0);
         for f in 0..a.len() / FR as usize {
             let end = (f + 1) * FR as usize;
             while done + CHUNK <= end {
                 let p = m.vad.chunk(&mut st, &a[done..done + CHUNK]);
-                on = p > 0.5 || (on && p > 0.35);
+                on = p > vad_on || (on && p > vad_off);
                 done += CHUNK;
             }
             vf.push(on);

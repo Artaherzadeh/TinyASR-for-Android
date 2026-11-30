@@ -169,9 +169,11 @@ impl<'a> Tensors<'a> {
             // TZF4 (tinyasr 4): TZF3 + lang_dec (a version 3 library refuses it); TZF5 (tinyasr 5): may set
             // "first_block_all" = 0, which a version 4 library would ignore and decode wrongly, so it refuses TZF5;
             // TZF6 (tinyasr 6): the writing rules "lang.K.units" / "lang.K.ends" / "lang.K.trim" (Chinese: one unit per
-            // character, 。？！ end a sentence), which a version 5 library would ignore (a sentence as one word)
-            b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" => (true, true),
-            _ => return Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6)"),
+            // character, 。？！ end a sentence), which a version 5 library would ignore (a sentence as one word);
+            // TZF7 (tinyasr 7): optional VAD speech thresholds "vad_on" / "vad_off" (e.g. Arabic: ultra-soft 0.10 / 0.06),
+            // which a version 6 library would ignore
+            b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7" => (true, true),
+            _ => return Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7)"),
         };
         let mut cfg = BTreeMap::new();
         for _ in 0..r.u32()? {
@@ -1171,6 +1173,10 @@ pub struct Model {
     pub pieces: Vec<String>,
     /// The languages, in the model's order (its lang_embed rows and output blocks).
     pub langs: Vec<LangInfo>,
+    /// VAD speech hysteresis thresholds: speech starts above `vad_on` and ends at or below `vad_off` (TZF7: "vad_on" /
+    /// "vad_off" text settings; default 0.5 / 0.35).
+    pub vad_on: f32,
+    pub vad_off: f32,
 }
 
 /// A language of the model: its code and how its text is written, all from the model file (TZF3: "lang.K" = code,
@@ -1522,6 +1528,7 @@ impl Model {
             None
         };
         let head = Head::load(&mut w, enc_dim, dec_dim)?;
+        let (vad_on, vad_off) = vad_thresholds(&w.text)?;
         Ok(Model {
             head,
             embed,
@@ -1541,6 +1548,8 @@ impl Model {
             chunk,
             pieces: core::mem::take(&mut w.pieces),
             langs,
+            vad_on,
+            vad_off,
         })
     }
 
@@ -2213,5 +2222,46 @@ impl<'m> Stream<'m> {
         }
         let frame0 = (self.chunks * t / 2) as u32;
         m.greedy(&enc, te, self.lang, &mut self.dec, frame0)
+    }
+}
+
+/// Optional per-model VAD hysteresis thresholds (TZF7): `"vad_on"` / `"vad_off"` in [0, 1], with `vad_off <= vad_on`.
+fn vad_thresholds(text: &BTreeMap<String, String>) -> R<(f32, f32)> {
+    let parse_prob = |k: &str| -> R<Option<f32>> {
+        match text.get(k) {
+            Some(s) => {
+                let v: f32 = s.parse().map_err(|_| SETTING)?;
+                if v.is_finite() && (0.0..=1.0).contains(&v) { Ok(Some(v)) } else { Err(SETTING) }
+            }
+            None => Ok(None),
+        }
+    };
+    let vad_on = parse_prob("vad_on")?.unwrap_or(0.5);
+    let vad_off = parse_prob("vad_off")?.unwrap_or(if text.contains_key("vad_on") { vad_on * 0.7 } else { 0.35 });
+    if vad_off > vad_on {
+        return Err(SETTING);
+    }
+    Ok((vad_on, vad_off))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect()
+    }
+
+    #[test]
+    fn vad_thresholds_parse() {
+        assert_eq!(vad_thresholds(&map(&[])), Ok((0.5, 0.35)));
+        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.10"), ("vad_off", "0.06")])), Ok((0.10, 0.06)));
+        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.20")])), Ok((0.20, 0.14)));
+        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.0"), ("vad_off", "0.0")])), Ok((0.0, 0.0)));
+        assert!(vad_thresholds(&map(&[("vad_on", "0.10"), ("vad_off", "0.20")])).is_err());
+        assert!(vad_thresholds(&map(&[("vad_on", "-0.1")])).is_err());
+        assert!(vad_thresholds(&map(&[("vad_on", "1.5")])).is_err());
+        assert!(vad_thresholds(&map(&[("vad_on", "nan")])).is_err());
+        assert!(vad_thresholds(&map(&[("vad_off", "bad")])).is_err());
     }
 }
