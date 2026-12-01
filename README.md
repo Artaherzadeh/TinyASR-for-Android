@@ -48,6 +48,8 @@ WER %, second pass (beam 4) / streaming (greedy)
 |  |  | German | 6.88 / 7.96 | 9.30 / 10.20 |
 | `zh` (67M) | 35.5 MiB | Chinese (Simplified) (CER) | 9.16 | 12.57 |
 |  |  | Chinese (Traditional) (CER) | 9.04 | — |
+| `tr-az` (62M) | 29.9 MiB | Turkish | 7.72 / 9.12 | 9.19 / 11.03 |
+|  |  | Azerbaijani | 10.47 / 12.15 | 8.97 / 10.33 |
 
 ### License
 
