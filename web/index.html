@@ -242,6 +242,8 @@ const MODELS = [
   { file: "zh.tzf", name: "Chinese (Simplified, Traditional)", langs: ["zh-Hans", "zh-Hant"], mb: 37.2 },
   // Turkish + Azerbaijani (TZF4: per-language decoder, so each keeps its own orthography and conventions); English words inside kept
   { file: "tr-az.tzf", name: "Turkish, Azerbaijani", langs: ["tr", "az"], mb: 31.3 },
+  // Hindi + Marathi + Urdu (TZF6: 5 codes — hi/mr with inline English & ".", hi-Deva/mr-Deva pure Devanagari with "।", ur Nastaliq with "۔" & inline English)
+  { file: "hi-mr-ur.tzf", name: "Hindi, Marathi, Urdu", langs: ["hi", "hi-Deva", "mr", "mr-Deva", "ur"], mb: 31.8 },
 ];
 // fetches name.gz, or name itself when there's no .gz
 async function fetchModelFile(name) {
@@ -257,16 +259,17 @@ async function gunzip(buf) {
   if (b[0] !== 0x1f || b[1] !== 0x8b) return buf;
   return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
 }
-const NAMES = { en: "English", ru: "Русский", uk: "Українська", es: "Español", it: "Italiano", pt: "Português", uz: "Oʻzbekcha", fa: "فارسی", km: "ខ្មែរ", ar: "العربية", id: "Bahasa Indonesia", ms: "Bahasa Melayu", fr: "Français", de: "Deutsch", zh: "中文", tr: "Türkçe", az: "Azərbaycan dili" };
+const NAMES = { en: "English", ru: "Русский", uk: "Українська", es: "Español", it: "Italiano", pt: "Português", uz: "Oʻzbekcha", fa: "فارسی", km: "ខ្មែរ", ar: "العربية", id: "Bahasa Indonesia", ms: "Bahasa Melayu", fr: "Français", de: "Deutsch", zh: "中文", tr: "Türkçe", az: "Azərbaycan dili", hi: "हिन्दी", mr: "मराठी", ur: "اردو" };
 // Auto-detect: the model each language is recognized with (en, ru: the en-ru-uk model). tinylid v14 (60 classes, 2026-11-23)
 // knows Indonesian and Malay (-> id-ms.tzf: one model for both, so tinylid's id/ms mix-ups stay inside it and the code picks
 // the spelling), French and German (-> fr-de.tzf), Mandarin (zh -> zh.tzf, Simplified unless the Traditional variant was
-// picked; Cantonese, yue, has no model yet), Turkish and Azerbaijani (-> tr-az.tzf); Arabic is not here yet, so its model is chosen from the model list
+// picked; Cantonese, yue, has no model yet), Turkish and Azerbaijani (-> tr-az.tzf), Hindi, Marathi, and Urdu (-> hi-mr-ur.tzf); Arabic is not here yet, so its model is chosen from the model list
 
 const MODEL_OF = { en: 0, ru: 0, uk: 0, es: 1, it: 1, pt: 1, uz: 2, fa: 3, km: 4, id: MODELS.findIndex(m => m.file === "id-ms.tzf"), ms: MODELS.findIndex(m => m.file === "id-ms.tzf"),
   fr: MODELS.findIndex(m => m.file === "fr-de.tzf"), de: MODELS.findIndex(m => m.file === "fr-de.tzf"),
   zh: MODELS.findIndex(m => m.file === "zh.tzf"),
-  tr: MODELS.findIndex(m => m.file === "tr-az.tzf"), az: MODELS.findIndex(m => m.file === "tr-az.tzf") };
+  tr: MODELS.findIndex(m => m.file === "tr-az.tzf"), az: MODELS.findIndex(m => m.file === "tr-az.tzf"),
+  hi: MODELS.findIndex(m => m.file === "hi-mr-ur.tzf"), mr: MODELS.findIndex(m => m.file === "hi-mr-ur.tzf"), ur: MODELS.findIndex(m => m.file === "hi-mr-ur.tzf") };
 // tinylid runs once the speech heard so far (pauses not counted) is this long; its top language counts when this sure.
 // Later checks hear more and can still correct an earlier verdict (a short window is often unsure or wrong).
 const LID_AT = [[1, 0.85], [2, 0.75], [5, 0.6], [10, 0.6], [20, 0.6]];

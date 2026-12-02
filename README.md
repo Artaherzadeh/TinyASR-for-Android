@@ -47,6 +47,9 @@ WER %, second pass (beam 4) / streaming (greedy)
 |  |  | Chinese (Traditional) (CER) | 9.04 | — |
 | `tr-az` (62M) | 29.9 MiB | Turkish | 7.72 / 9.12 | 9.19 / 11.03 |
 |  |  | Azerbaijani | 10.47 / 12.15 | 8.97 / 10.33 |
+| `hi-mr-ur` (62M) | 30.4 MiB | Hindi | 10.70 / 12.51 | 11.62 / 17.36 |
+|  |  | Marathi | 19.09 / 20.22 | 17.97 / 19.36 |
+|  |  | Urdu | 13.72 / 15.07 | 13.14 / 17.27 |
 
 ### License
 
