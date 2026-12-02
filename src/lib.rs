@@ -213,10 +213,13 @@ pub struct Options {
     /// Beam width of the full-context pass (re-decodes of the open sentence); 1: greedy (fastest). Streaming text is
     /// always greedy.
     pub beam: usize,
+    /// Save CPU in live sessions (for low/mid-range devices): run the end-of-turn head once per pause on a shorter
+    /// window, count its time against the re-decode budget, and space out periodic re-decodes.
+    pub low_cpu: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { start_lang: String::new(), clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM }
+        Options { start_lang: String::new(), clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM, low_cpu: false }
     }
 }

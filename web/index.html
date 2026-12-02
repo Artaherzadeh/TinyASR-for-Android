@@ -138,14 +138,14 @@ onmessage = ev => {
       stop();
       M = models[m.file];
       const l = cstr(m.langs), s0 = m.start ? cstr(m.start) : null;
-      S = x.tinyasr_session_new(M, l[0], s0 ? s0[0] : 0, x.tinyasr_clock(), BEAM);
+      S = x.tinyasr_session_new(M, l[0], s0 ? s0[0] : 0, x.tinyasr_clock(), BEAM, 0);
       free(l); if (s0) free(s0);
     } else if (m.type === "replay") {
       // auto-detect switched the language: the old session is dropped (no events), a new one hears the recording so far
       if (S) { x.tinyasr_session_free(S); S = 0; }
       M = models[m.file];
       const l = cstr(m.langs), s0 = cstr(m.langs.split(",")[0]);  // start in the first language (the library orders by the model)
-      S = x.tinyasr_session_new(M, l[0], s0[0], x.tinyasr_clock(), BEAM);
+      S = x.tinyasr_session_new(M, l[0], s0[0], x.tinyasr_clock(), BEAM, 0);
       free(l); free(s0);
       const ev = [];
       for (const c of m.chunks) ev.push(...JSON.parse(str(withPcm(c, p => x.tinyasr_session_push(S, p, c.length)))));

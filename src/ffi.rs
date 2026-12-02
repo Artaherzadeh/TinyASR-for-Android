@@ -258,7 +258,7 @@ pub unsafe extern "C" fn tinyasr_lang(m: *const Models, i: u32) -> *const c_char
 
 /// A live session. `langs`: the languages to recognize in, comma-separated ("en,ru"; null or "": all). One fixes the
 /// language; with several the recognizer picks among them, starting from `start_lang` (may be null). `clock`: a monotonic clock in seconds, or null (re-decode time is then estimated).
-/// `beam`: beam width of the full-context passes (0: the default, 4; 1: greedy).
+/// `beam`: beam width of the full-context passes (0: the default, 4; 1: greedy). `low_cpu`: non-zero to save CPU on low/mid-range devices.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_new(
     m: *const Models,
@@ -266,6 +266,7 @@ pub unsafe extern "C" fn tinyasr_session_new(
     start_lang: *const c_char,
     clock: Option<extern "C" fn() -> f64>,
     beam: u32,
+    low_cpu: i32,
 ) -> *mut CSession {
     // SAFETY: m is null or came from tinyasr_load and outlives the session (the caller's contract).
     let Some(m): Option<&'static Models> = (unsafe { m.as_ref() }) else {
@@ -275,6 +276,7 @@ pub unsafe extern "C" fn tinyasr_session_new(
     if beam > 0 {
         opt.beam = beam as usize;
     }
+    opt.low_cpu = low_cpu != 0;
     // SAFETY: null or NUL-terminated strings.
     opt.start_lang = unsafe { text(start_lang) }.into();
     if let Some(c) = clock {
