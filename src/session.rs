@@ -82,6 +82,7 @@ pub struct Session<'m> {
     stream_aud: i64,   // cumulative samples passed to stream.accept()
     open_ends: Vec<(f64, String)>, // sentence ends the last re-decode wrote (end s, word)
     prev_ends: Vec<(f64, String)>, // and the one before it
+    last_frozen: Vec<(f64, String)>, // last few frozen words (end s, norm) to dedup late stream tail after freeze
 }
 
 impl<'m> Session<'m> {
@@ -131,6 +132,7 @@ impl<'m> Session<'m> {
             stream_aud: 0,
             open_ends: Vec::new(),
             prev_ends: Vec::new(),
+            last_frozen: Vec::new(),
         }
     }
 
@@ -269,13 +271,25 @@ impl<'m> Session<'m> {
         let o0 = self.open0 as f64 / SR as f64;
         let after = self.open.last().map_or(o0, |w| w.te + 0.04);
         let mut tw: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0).collect();
-        // the full pass times a word earlier than the stream: the stream's copy of the re-decode's last words can pass
-        // the time filter and show twice. Stream words that repeat the last open words (within 0.8 s) go
-        if let Some(lw) = self.open.last() {
-            let last: Vec<String> = self.open[self.open.len().saturating_sub(3)..].iter().map(|w| norm(&w.w)).collect();
+        // the full pass times a word earlier than the stream: the stream's copy of the re-decode's last words (or
+        // a partial word piece like "дума" after "думаешь?") can pass the time filter and show twice. Stream words
+        // that repeat or prefix-match the last open (or just-frozen) words within 0.8 s go
+        let (lw_te, last): (Option<f64>, Vec<String>) = if let Some(lw) = self.open.last() {
+            (Some(lw.te), self.open[self.open.len().saturating_sub(3)..].iter().map(|w| norm(&w.w)).collect())
+        } else if let Some((te, _)) = self.last_frozen.last() {
+            (Some(*te), self.last_frozen.iter().map(|(_, w)| w.clone()).collect())
+        } else {
+            (None, Vec::new())
+        };
+        if let Some(lw_te) = lw_te {
             let (mut k, mut j) = (0, 0);
-            while k < tw.len() && tw[k].t < lw.te + 0.8 {
-                let Some(i) = last[j.min(last.len())..].iter().position(|w| *w == norm(&tw[k].w)) else { break };
+            while k < tw.len() && tw[k].t < lw_te + 0.8 {
+                let nt = norm(&tw[k].w);
+                let Some(i) = last[j.min(last.len())..].iter().position(|w| {
+                    *w == nt || (!w.is_empty() && nt.chars().count() >= 2 && (w.starts_with(&nt) || nt.starts_with(w.as_str())))
+                }) else {
+                    break;
+                };
                 j += i + 1;
                 k += 1;
             }
@@ -388,6 +402,8 @@ impl<'m> Session<'m> {
         }
         self.ev.push(Event::Commit(words));
         self.ended = is_end(&self.open[n - 1].w, &self.m.asr.langs[self.lang]);
+        let start = n.saturating_sub(3);
+        self.last_frozen = self.open[start..n].iter().map(|w| (w.te, norm(&w.w))).collect();
         let b = (cut as f64 / FR as f64).round() as i64 * FR;
         self.open.drain(..n);
         self.open0 = b;
