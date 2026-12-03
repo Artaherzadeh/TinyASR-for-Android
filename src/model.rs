@@ -52,7 +52,7 @@ impl Ints<'_> {
             self.raw[i] as i8
         } else {
             let b = self.raw[i / 2];
-            (if i.is_multiple_of(2) { b & 15 } else { b >> 4 }) as i8 - 8
+            (if i % 2 == 0 { b & 15 } else { b >> 4 }) as i8 - 8
         }
     }
 
@@ -284,7 +284,7 @@ impl<'a> Tensors<'a> {
         let b = Some(self.vec(&alloc::format!("{k}.bias"), cout)?);
         let perm = |p: usize| (p % cin) * 9 + p / cin;
         let w = match data {
-            Data::Int(q) if q.row == kk && q.group == kk && kk.is_multiple_of(16) => {
+            Data::Int(q) if q.row == kk && q.group == kk && kk % 16 == 0 => {
                 Weight::Int(Quant::new(cout, kk, kk, q.bits == 4, |j, p| q.code(j, perm(p)), |j, _| q.scale(j, 0)))
             }
             data => {

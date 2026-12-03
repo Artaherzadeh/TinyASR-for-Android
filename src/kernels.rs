@@ -349,7 +349,7 @@ pub fn ln(x: f32) -> f32 {
 #[allow(unsafe_code, clippy::approx_constant)]
 pub fn swoosh4(x: &mut [f32], shift: f32, c: f32) {
     use core::arch::aarch64::*;
-    assert!(x.len().is_multiple_of(4));
+    assert!(x.len() % 4 == 0);
     // SAFETY: NEON is mandatory on aarch64; every access is a whole 4-value chunk of x.
     unsafe {
         let f = |v: f32| vdupq_n_f32(v);
@@ -676,7 +676,7 @@ impl Quant {
 
     /// `lay`: the layout of the path that will multiply it.
     fn with_layout(n: usize, k: usize, group: usize, int4: bool, lay: Lay, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize, usize) -> f32) -> Quant {
-        assert!(n > 0 && group > 0 && group.is_multiple_of(16) && k.is_multiple_of(group));
+        assert!(n > 0 && group > 0 && group % 16 == 0 && k % group == 0);
         let wd = lay.width();
         let pb = k * wd / if int4 { 2 } else { 1 };
         let ng = k / group;
@@ -743,7 +743,7 @@ impl Quant {
     /// `gemm` of m rows; `wide`: they are the m / 2 rows of `a` as (hi, lo) pairs of int8 rows (`gemm_wide`).
     fn gemm_as(&self, a: &[f32], m: usize, bias: Option<&[f32]>, wide: bool) -> Vec<f32> {
         let per = if wide { 2 } else { 1 }; // rows of the product per row of `a`
-        assert!(m.is_multiple_of(per) && a.len() >= m / per * self.k);
+        assert!(m % per == 0 && a.len() >= m / per * self.k);
         let a = &a[..m / per * self.k];
         let path = path();
         assert!(!wide || !matches!(path, Path::F32 | Path::X86), "16-bit activations: integer kernels only");
@@ -918,7 +918,7 @@ impl Quant {
                 let (op, st) = if direct { (out[o0..].as_mut_ptr(), stride) } else { (part.as_mut_ptr(), 8) };
                 assert!(!direct || pairs == 0 || o0 + (rows - 1) * stride + 8 <= out.len());
                 assert!(act.q.len() >= pairs * 2 * k && act.s.len() >= pairs * ng * 4 && w.len() >= k * if self.int4 { 4 } else { 8 } && sw.len() >= ng * 8);
-                assert!(g.is_multiple_of(16) && k.is_multiple_of(g));
+                assert!(g % 16 == 0 && k % g == 0);
                 // SAFETY: the path was picked for this CPU's features (`path`); `pairs` row pairs of 2k codes and of
                 // ng x 4 scales in act, the panel's weights and scales, 8 bias values and 2 * pairs rows of 8 outputs
                 // `st` apart from op (asserted).
@@ -1034,7 +1034,7 @@ impl Quant {
         let (n, k, g) = (self.n, self.k, self.group);
         let ng = k / g;
         let pb = self.panel_bytes();
-        assert!(q.len() >= rows * k && sa.len() >= rows * ng && g.is_multiple_of(16));
+        assert!(q.len() >= rows * k && sa.len() >= rows * ng && g % 16 == 0);
         for jp in jp0..jp1 {
             let w = &self.w[jp * pb..(jp + 1) * pb];
             let sw = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
@@ -1049,7 +1049,7 @@ impl Quant {
                 let mut part = if cols < 8 { vec![0f32; rows * 8] } else { Vec::new() };
                 let (op, st) = if cols < 8 { (part.as_mut_ptr(), 8) } else { (out[j0 - c0..].as_mut_ptr(), stride) };
                 assert!(cols < 8 || rows == 0 || (rows - 1) * stride + j0 - c0 + 8 <= out.len());
-                assert!(w.len() >= k * if self.int4 { 4 } else { 8 } && sw.len() >= ng * 8 && k.is_multiple_of(g));
+                assert!(w.len() >= k * if self.int4 { 4 } else { 8 } && sw.len() >= ng * 8 && k % g == 0);
                 // SAFETY: the `sdot` layout is built only on the dotprod path (`Quant::new`); `rows` rows of k codes in
                 // q and of ng scales in sa (asserted above the loop), the panel's weights and scales, 8 bias values and
                 // rows of 8 outputs `st` apart from op (asserted here).
@@ -1091,7 +1091,7 @@ impl Quant {
 fn tile4(rr: usize, int4: bool, a: &[i8], sa: &[f32], w: &[u8], sw: &[f32], k: usize, g: usize, t: &mut [[f32; 8]; 4]) {
     let ng = k / g;
     assert!((1..=4).contains(&rr) && a.len() >= rr * k && sa.len() >= rr * ng);
-    assert!(w.len() >= k * if int4 { 4 } else { 8 } && sw.len() >= ng * 8 && g.is_multiple_of(16) && k.is_multiple_of(g));
+    assert!(w.len() >= k * if int4 { 4 } else { 8 } && sw.len() >= ng * 8 && g % 16 == 0 && k % g == 0);
     for r in 0..rr {
         for o in 0..8 {
             let mut f = 0f32;
@@ -1291,7 +1291,7 @@ fn quant8(x: &[f32], inv: f32, out: &mut [i8]) {
 fn tile(path: Path, rp: usize, int4: bool, a: &[i8], sa: &[f32], w: &[u8], sw: &[f32], k: usize, g: usize, t: &mut [[[f32; 4]; 4]; RPMAX]) {
     let ng = k / g;
     assert!((1..=RPMAX).contains(&rp) && (rp <= 2 || path == Path::Mmla) && a.len() >= rp * 2 * k && sa.len() >= rp * ng * 4);
-    assert!(w.len() >= k * if int4 { 4 } else { 8 } && sw.len() >= ng * 8 && g.is_multiple_of(16) && k.is_multiple_of(g));
+    assert!(w.len() >= k * if int4 { 4 } else { 8 } && sw.len() >= ng * 8 && g % 16 == 0 && k % g == 0);
     match path {
         #[cfg(target_arch = "aarch64")]
         Path::Mmla | Path::Neon => {
@@ -1360,7 +1360,7 @@ fn tile_scalar(rp: usize, int4: bool, a: &[i8], sa: &[f32], w: &[u8], sw: &[f32]
         let base = (o / 2) * 16 + (o % 2) * 8 + kk % 8;
         if int4 {
             let b = w[base + (kk / 16) * 64];
-            (if (kk / 8).is_multiple_of(2) { b << 4 } else { b & 0xf0 }) as i8 as i32
+            (if (kk / 8) % 2 == 0 { b << 4 } else { b & 0xf0 }) as i8 as i32
         } else {
             w[base + (kk / 8) * 64] as i8 as i32
         }
@@ -2174,7 +2174,7 @@ impl QuantF {
     pub fn new(n: usize, k: usize, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize) -> f32) -> QuantF {
         let int = (cfg!(target_arch = "aarch64") || cfg!(all(target_arch = "arm", any(target_os = "android", target_os = "linux"))))
             && matches!(path(), Path::Neon | Path::Dot | Path::Mmla)
-            && k.is_multiple_of(16);
+            && k % 16 == 0;
         QuantF::new_as(n, k, int, code, scale)
     }
 
@@ -2508,7 +2508,7 @@ impl ActX {
     fn new(a: &[f32], m: usize, k: usize, g: usize) -> ActX {
         let ng = k / g;
         let (mut q, mut s, mut sum) = (vec![0i8; m * k], vec![0f32; m * ng], vec![0i32; m * ng]);
-        if g.is_multiple_of(16) && x86() >= X86::Avx {
+        if g % 16 == 0 && x86() >= X86::Avx {
             assert!(a.len() >= m * k);
             #[allow(unsafe_code)]
             // SAFETY: a holds m rows of k, q m x k, s and sum m x ng (just made); the level was detected on this CPU.
@@ -2704,7 +2704,7 @@ mod x86 {
                 let k0 = b * ks;
                 let sc = _mm256_loadu_ps(s.add(k0 / g * 8));
                 let t = transpose(w.add(b * 64));
-                let byte = |i: usize| if i.is_multiple_of(2) { t[i / 2] } else { _mm_unpackhi_epi64(t[i / 2], t[i / 2]) };
+                let byte = |i: usize| if i % 2 == 0 { t[i / 2] } else { _mm_unpackhi_epi64(t[i / 2], t[i / 2]) };
                 let wv = |v: __m128i| _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v)), sc);
                 for h in 0..if INT4 { 2 } else { 1 } {
                     for i in 0..8 {
@@ -2737,7 +2737,7 @@ mod x86 {
                 let sc = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(_mm256_loadu_ps(s0.add(k0 / g * 8))), _mm256_loadu_ps(s1.add(k0 / g * 8)));
                 let (t0, t1) = (transpose(w0.add(b * 64)), transpose(w1.add(b * 64)));
                 // byte i of outputs 0..8 (low half), 8..16 (high half)
-                let byte = |i: usize| if i.is_multiple_of(2) { _mm_unpacklo_epi64(t0[i / 2], t1[i / 2]) } else { _mm_unpackhi_epi64(t0[i / 2], t1[i / 2]) };
+                let byte = |i: usize| if i % 2 == 0 { _mm_unpacklo_epi64(t0[i / 2], t1[i / 2]) } else { _mm_unpackhi_epi64(t0[i / 2], t1[i / 2]) };
                 let wv = |v: __m128i| _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(v)), sc);
                 for h in 0..if INT4 { 2 } else { 1 } {
                     for i in 0..8 {
@@ -2794,7 +2794,7 @@ mod x86 {
         let (k, g, ng, pb) = (q.k, q.group, q.k / q.group, q.panel_bytes());
         let np = q.n.div_ceil(8);
         let pairs = (jp1 - jp0).div_ceil(2);
-        assert!(jp0.is_multiple_of(2) && jp1 <= np && a.len() >= m * k && init.len() >= jp0 * 8 + pairs * 16 && q.w.len() >= jp1 * pb && q.s.len() >= jp1 * ng * 8);
+        assert!(jp0 % 2 == 0 && jp1 <= np && a.len() >= m * k && init.len() >= jp0 * 8 + pairs * 16 && q.w.len() >= jp1 * pb && q.s.len() >= jp1 * ng * 8);
         assert!(m == 0 || o.len() >= (m - 1) * stride + pairs * 16);
         let zero = vec![0f32; ng * 8];
         for pp in 0..pairs {
@@ -2885,7 +2885,7 @@ mod x86 {
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
     pub unsafe fn act_avx512(a: &[f32], m: usize, k: usize, g: usize, q: &mut [i8], s: &mut [f32], sum: &mut [i32]) {
         let ng = k / g;
-        assert!(g.is_multiple_of(16) && a.len() >= m * k && q.len() >= m * k && s.len() >= m * ng && sum.len() >= m * ng);
+        assert!(g % 16 == 0 && a.len() >= m * k && q.len() >= m * k && s.len() >= m * ng && sum.len() >= m * ng);
         // SAFETY: every access is inside the m x k (q, a) and m x ng (s, sum) asserted above.
         unsafe {
             let (ap, qp) = (a.as_ptr(), q.as_mut_ptr());
@@ -2918,7 +2918,7 @@ mod x86 {
     #[target_feature(enable = "avx")]
     pub unsafe fn act_avx(a: &[f32], m: usize, k: usize, g: usize, q: &mut [i8], s: &mut [f32], sum: &mut [i32]) {
         let ng = k / g;
-        assert!(g.is_multiple_of(16) && a.len() >= m * k && q.len() >= m * k && s.len() >= m * ng && sum.len() >= m * ng);
+        assert!(g % 16 == 0 && a.len() >= m * k && q.len() >= m * k && s.len() >= m * ng && sum.len() >= m * ng);
         // SAFETY: as `act_avx512`.
         unsafe {
             let (ap, qp) = (a.as_ptr(), q.as_mut_ptr());
