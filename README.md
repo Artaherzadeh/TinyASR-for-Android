@@ -50,6 +50,9 @@ WER %, second pass (beam 4) / streaming (greedy)
 | `hi-mr-ur` (62M) | 30.4 MiB | Hindi | 10.70 / 12.51 | 11.62 / 17.36 |
 |  |  | Marathi | 19.09 / 20.22 | 17.97 / 19.36 |
 |  |  | Urdu | 13.72 / 15.07 | 13.14 / 17.27 |
+| `pl-cs-sk` (62M) | 30.3 MiB | Polish | 7.08 / 8.13 | 5.53 / 6.36 |
+|  |  | Czech | 8.06 / 9.05 | 5.44 / 6.37 |
+|  |  | Slovak | 5.21 / 5.80 | 8.06 / 9.17 |
 
 ### License
 
