@@ -33,7 +33,8 @@ pub struct Transcription<'m> {
     ended: bool,
     last_end: f64, // end of the last word given out (s)
     para: crate::tinypar::ParaState,
-    pending: Option<(Vec<Word>, usize)>, // 1-piece lookahead when tinypar is bound
+    pending: alloc::collections::VecDeque<(Vec<Word>, usize)>, // multi-piece lookahead (~4 pieces) when tinypar is bound
+    eof: bool,
 }
 
 impl<'m> Transcription<'m> {
@@ -58,7 +59,7 @@ impl<'m> Transcription<'m> {
         let langs = allowed(m, langs);
         Transcription {
             m, audio: a, vf, lang: langs[0], langs, beam: beam.max(1), open0: 0, ctx: 0, ended: true, last_end: 0.0,
-            para: crate::tinypar::ParaState::new(), pending: None,
+            para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(), eof: false,
         }
     }
 
@@ -95,23 +96,19 @@ impl Iterator for Transcription<'_> {
     fn next(&mut self) -> Option<Vec<Word>> {
         let m = self.m;
         if let Some(ref para) = m.para {
-            // 1-piece lookahead so tinypar sees both past and upcoming sentence context + real pause_sec!
-            let cur = match self.pending.take() {
-                Some(p) => p,
-                None => {
-                    let w = m.with_threads(|| self.next_here())?;
-                    (w, self.lang)
+            // Buffer up to 4 upcoming pieces (~10-16 sentences) so tinypar has rich bidirectional future context!
+            while !self.eof && self.pending.len() < 5 {
+                match m.with_threads(|| self.next_here()) {
+                    Some(w) => self.pending.push_back((w, self.lang)),
+                    None => self.eof = true,
                 }
-            };
-            let nxt = m.with_threads(|| self.next_here()).map(|w| (w, self.lang));
-            let lookahead_owned = nxt.as_ref().map(|(nw, _)| {
-                let txt = crate::tinypar::ParaState::join_text(nw);
-                let pause = cur.0.last().zip(nw.first()).map(|(a, b)| (b.start - a.end).max(0.0));
-                (txt, pause)
-            });
-            self.pending = nxt;
-            let la_ref = lookahead_owned.as_ref().map(|(t, p)| (t.as_str(), *p));
-            return Some(self.para.format_piece(para, cur.0, la_ref, m.code(cur.1)));
+            }
+            let (cur_w, cur_lang) = self.pending.pop_front()?;
+            let mut la_sents = Vec::new();
+            for (pw, _) in &self.pending {
+                la_sents.extend(crate::tinypar::ParaState::split_texts(pw));
+            }
+            return Some(self.para.format_piece(para, cur_w, &la_sents, m.code(cur_lang)));
         }
         m.with_threads(|| self.next_here())
     }
