@@ -1,6 +1,6 @@
 # tinyasr
 
-**Tiny** **A**utomatic **S**peech **R**ecognition library for running new trained Zipformer2 models, aimed to bring accurate on device speech recognition with small to download models.
+**Tiny** **A**utomatic **S**peech **R**ecognition library for running new trained Zipformer2 and Zapformer models, aimed to bring accurate on device speech recognition with small to download models.
 
 Demo at: https://dkaraush.github.io/tinyasr/web/
 
@@ -53,6 +53,13 @@ WER %, second pass (beam 4) / streaming (greedy)
 | `pl-cs-sk` (62M) | 30.3 MiB | Polish | 7.08 / 8.13 | 5.53 / 6.36 |
 |  |  | Czech | 8.06 / 9.05 | 5.44 / 6.37 |
 |  |  | Slovak | 5.21 / 5.80 | 8.06 / 9.17 |
+| `bg-sr-hr-bs-sl-mk` (66M) | 35.1 MiB | Bulgarian | 9.13 / 12.46 | 10.68 / 14.33 |
+|  |  | Serbian (Cyrillic) | 6.58 / 10.56 | 6.13 / 9.85 |
+|  |  | Serbian (Latin) | 6.39 / 11.36 | — |
+|  |  | Croatian | 8.40 / 12.42 | — |
+|  |  | Bosnian | 8.99 / 13.11 | — |
+|  |  | Slovenian | 11.17 / 16.39 | 9.41 / 14.36 |
+|  |  | Macedonian | 6.08 / 7.95 | 6.12 / 9.21 |
 
 ### License
 
