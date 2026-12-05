@@ -104,10 +104,11 @@ impl Iterator for Transcription<'_> {
                 }
             }
             let (cur_w, cur_lang) = self.pending.pop_front()?;
-            let mut la_sents = Vec::new();
+            let mut la_words = Vec::new();
             for (pw, _) in &self.pending {
-                la_sents.extend(crate::tinypar::ParaState::split_texts(pw));
+                la_words.extend_from_slice(pw);
             }
+            let la_sents = crate::tinypar::ParaState::split_texts(&la_words);
             return Some(self.para.format_piece(para, cur_w, &la_sents, m.code(cur_lang)));
         }
         m.with_threads(|| self.next_here())

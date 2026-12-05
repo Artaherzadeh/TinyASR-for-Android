@@ -659,16 +659,16 @@ fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
 }
 
 /// Split a slice of `Word` into individual sentence slices (ending at sentence-terminal punctuation).
+/// Never splits before a word starting with a lowercase letter (e.g., after abbreviations like "т.е." or "e.g.").
 fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
+    let words: Vec<Word> = ws.into_iter().filter(|w| w.text != "\n" && w.text != "\n\n").collect();
     let mut out = Vec::new();
     let mut cur = Vec::new();
-    for w in ws {
-        if w.text == "\n" || w.text == "\n\n" {
-            continue;
-        }
-        let ends = is_sent_end(&w.text);
-        cur.push(w);
-        if ends {
+    for i in 0..words.len() {
+        let ends = is_sent_end(&words[i].text);
+        let next_lower = words.get(i + 1).is_some_and(|nw| starts_lowercase(&nw.text));
+        cur.push(words[i].clone());
+        if ends && !next_lower {
             out.push(core::mem::take(&mut cur));
         }
     }
@@ -679,12 +679,20 @@ fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
 }
 
 #[inline]
+fn starts_lowercase(s: &str) -> bool {
+    s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| c.is_lowercase())
+}
+
+#[inline]
 fn is_sent_end(s: &str) -> bool {
     let t = s.trim_end_matches(|c: char| matches!(c, '"' | '\'' | '»' | '”' | ')' | ']'));
+    if t.ends_with("...") || t.ends_with('…') {
+        return false;
+    }
     let Some(c) = t.chars().last() else {
         return false;
     };
-    matches!(c, '.' | '!' | '?' | '。' | '？' | '！' | '؟' | '…' | '।' | '॥' | '។' | '៕' | '။' | '።' | '։' | '۔' | '།')
+    matches!(c, '.' | '!' | '?' | '。' | '？' | '！' | '؟' | '।' | '॥' | '។' | '៕' | '။' | '።' | '։' | '۔' | '།')
 }
 
 /// Join a slice of `Word` into plain sentence text for tinypar feature extraction.
@@ -708,6 +716,7 @@ pub(crate) struct ParaState {
     para_sents: usize,
     para_chars: usize,
     total_chars: usize,
+    prev_ended: bool,
 }
 
 impl ParaState {
@@ -717,6 +726,7 @@ impl ParaState {
             para_sents: 0,
             para_chars: 0,
             total_chars: 0,
+            prev_ended: true,
         }
     }
 
@@ -743,6 +753,7 @@ impl ParaState {
                 out.extend(sp);
                 continue;
             }
+            let ends_here = sp.last().is_some_and(|w| is_sent_end(&w.text));
             let start = sp[0].start;
             let sent_chars = sent_text.chars().count();
             self.total_chars += sent_chars;
@@ -751,6 +762,23 @@ impl ParaState {
                 self.hist_sents.push(sent_text);
                 self.para_sents = 1;
                 self.para_chars = sent_chars;
+                self.prev_ended = ends_here;
+                out.extend(sp);
+                continue;
+            }
+
+            // Never break mid-sentence: if the previous piece did not end with sentence-terminal
+            // punctuation (e.g. cut at 20s cap/hesitation) or this fragment starts lowercase,
+            // merge it onto the previous sentence in history and emit with no break.
+            if !self.prev_ended || starts_lowercase(&sent_text) {
+                if let Some(last) = self.hist_sents.last_mut() {
+                    if !sp[0].join && !last.is_empty() {
+                        last.push(' ');
+                    }
+                    last.push_str(&sent_text);
+                }
+                self.para_chars += sent_chars;
+                self.prev_ended = ends_here;
                 out.extend(sp);
                 continue;
             }
@@ -760,6 +788,7 @@ impl ParaState {
             }
             let cur_idx = self.hist_sents.len();
             self.hist_sents.push(sent_text);
+            self.prev_ended = ends_here;
 
             if self.total_chars < MIN_PARA_CHARS {
                 self.para_sents += 1;
@@ -830,12 +859,11 @@ impl ParaState {
 
 impl TinyPar {
     /// Format a full session's committed pieces in one pass with full bidirectional sentence context.
-    /// Splits multi-sentence pieces into individual sentences and uses text-only mode (no synthetic-pause bias).
+    /// Flattens pieces first so mid-sentence piece cuts can never become paragraph breaks,
+    /// then splits at sentence boundaries and runs in text-only mode (no synthetic-pause bias).
     pub(crate) fn format_all(&self, pieces: Vec<Vec<Word>>, lang_code: &str) -> Vec<Word> {
-        let mut non_empty: Vec<Vec<Word>> = Vec::new();
-        for p in pieces {
-            non_empty.extend(split_into_sentences(p));
-        }
+        let all_words: Vec<Word> = pieces.into_iter().flatten().collect();
+        let non_empty = split_into_sentences(all_words);
         let n = non_empty.len();
         if n == 0 {
             return Vec::new();
@@ -997,5 +1025,52 @@ mod tests {
             assert!(TinyPar::from_bytes(&bytes[..bytes.len() - 10]).is_err());
             assert!(TinyPar::from_bytes(&bytes[..100]).is_err());
         }
+    }
+
+    #[test]
+    fn never_breaks_mid_sentence_across_pieces() {
+        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
+        let Ok(bytes) = std::fs::read(p) else { return };
+        let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
+        let mk = |s: &str| -> Vec<Word> {
+            s.split_whitespace()
+                .map(|w| Word { text: String::from(w), start: 0.0, end: 0.1, join: false })
+                .collect()
+        };
+        // Simulate a long speech where piece 4 is cut mid-sentence after "вы" (no terminal punctuation)
+        // and piece 5 continues with "пользуетесь, да, там ежедневно этим."
+        let pieces = vec![
+            mk("Сегодня мы поговорим о том, как устроены современные языковые модели и почему они работают именно так."),
+            mk("Это важная тема для всех, кто занимается разработкой голосовых интерфейсов и распознаванием речи."),
+            mk("Во-первых, нужно понимать, как текст разбивается на абзацы при длительной записи монолога."),
+            mk("Вторая проблема возникает, когда спикер делает паузу посередине фразы, потому что если вы"),
+            mk("пользуетесь, да, там ежедневно этим инструментом, то разрыв внутри предложения сразу бросается в глаза."),
+            mk("А теперь перейдём к совершенно другой теме про аппаратное ускорение и квантизацию весов."),
+        ];
+        // 1. Streaming ParaState::format_piece (full-file mode)
+        let mut st = ParaState::new();
+        let mut out_stream = Vec::new();
+        for (i, pc) in pieces.iter().enumerate() {
+            let la: Vec<Word> = pieces[i + 1..].iter().flatten().cloned().collect();
+            let la_sents = ParaState::split_texts(&la);
+            out_stream.extend(st.format_piece(&m, pc.clone(), &la_sents, "ru"));
+        }
+        let joined_stream = out_stream.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(
+            joined_stream.contains("если вы пользуетесь,"),
+            "streaming mode broke mid-sentence: {joined_stream}"
+        );
+        // 2. Batch TinyPar::format_all (live finish mode)
+        let out_batch = m.format_all(pieces, "ru");
+        let joined_batch = out_batch.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(
+            joined_batch.contains("если вы пользуетесь,"),
+            "batch mode broke mid-sentence: {joined_batch}"
+        );
+        // 3. Ellipsis and lowercase-after-dot must not split sentences
+        assert!(!is_sent_end("ну..."));
+        assert!(!is_sent_end("ну…"));
+        let s = split_into_sentences(mk("Мы используем т.е. обычную модель. Затем переходим дальше."));
+        assert_eq!(s.len(), 2);
     }
 }
