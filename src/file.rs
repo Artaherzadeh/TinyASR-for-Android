@@ -32,6 +32,8 @@ pub struct Transcription<'m> {
     ctx: usize,   // frames of left context for it
     ended: bool,
     last_end: f64, // end of the last word given out (s)
+    para: crate::tinypar::ParaState,
+    pending: Option<(Vec<Word>, usize)>, // 1-piece lookahead when tinypar is bound
 }
 
 impl<'m> Transcription<'m> {
@@ -54,7 +56,10 @@ impl<'m> Transcription<'m> {
             vf.push(on);
         }
         let langs = allowed(m, langs);
-        Transcription { m, audio: a, vf, lang: langs[0], langs, beam: beam.max(1), open0: 0, ctx: 0, ended: true, last_end: 0.0 }
+        Transcription {
+            m, audio: a, vf, lang: langs[0], langs, beam: beam.max(1), open0: 0, ctx: 0, ended: true, last_end: 0.0,
+            para: crate::tinypar::ParaState::new(), pending: None,
+        }
     }
 
     /// The language's code (with several: of the last piece).
@@ -89,6 +94,25 @@ impl Iterator for Transcription<'_> {
 
     fn next(&mut self) -> Option<Vec<Word>> {
         let m = self.m;
+        if let Some(ref para) = m.para {
+            // 1-piece lookahead so tinypar sees both past and upcoming sentence context + real pause_sec!
+            let cur = match self.pending.take() {
+                Some(p) => p,
+                None => {
+                    let w = m.with_threads(|| self.next_here())?;
+                    (w, self.lang)
+                }
+            };
+            let nxt = m.with_threads(|| self.next_here()).map(|w| (w, self.lang));
+            let lookahead_owned = nxt.as_ref().map(|(nw, _)| {
+                let txt = crate::tinypar::ParaState::join_text(nw);
+                let pause = cur.0.last().zip(nw.first()).map(|(a, b)| (b.start - a.end).max(0.0));
+                (txt, pause)
+            });
+            self.pending = nxt;
+            let la_ref = lookahead_owned.as_ref().map(|(t, p)| (t.as_str(), *p));
+            return Some(self.para.format_piece(para, cur.0, la_ref, m.code(cur.1)));
+        }
         m.with_threads(|| self.next_here())
     }
 }

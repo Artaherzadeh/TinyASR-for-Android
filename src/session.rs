@@ -83,6 +83,7 @@ pub struct Session<'m> {
     open_ends: Vec<(f64, String)>, // sentence ends the last re-decode wrote (end s, word)
     prev_ends: Vec<(f64, String)>, // and the one before it
     last_frozen: Vec<(f64, String)>, // last few frozen words (end s, norm) to dedup late stream tail after freeze
+    committed: Vec<Vec<Word>>, // kept only when tinypar is set, to format with full context at finish()
 }
 
 impl<'m> Session<'m> {
@@ -133,6 +134,7 @@ impl<'m> Session<'m> {
             open_ends: Vec::new(),
             prev_ends: Vec::new(),
             last_frozen: Vec::new(),
+            committed: Vec::new(),
         }
     }
 
@@ -183,6 +185,13 @@ impl<'m> Session<'m> {
         self.commit(true);
         self.stoks.clear();
         self.display();
+        if let Some(ref para) = self.m.para {
+            let pieces = core::mem::take(&mut self.committed);
+            if pieces.len() >= 2 {
+                let formatted = para.format_all(pieces, self.m.code(self.lang));
+                self.ev.push(Event::Replace(formatted));
+            }
+        }
         core::mem::take(&mut self.ev)
     }
 
@@ -399,6 +408,9 @@ impl<'m> Session<'m> {
         let words = self.out(&ws, ws.iter().map(|w| w.w.clone()), self.last_end);
         if let Some(w) = words.last() {
             self.last_end = w.end as f64;
+        }
+        if self.m.para.is_some() {
+            self.committed.push(words.clone());
         }
         self.ev.push(Event::Commit(words));
         self.ended = is_end(&self.open[n - 1].w, &self.m.asr.langs[self.lang]);

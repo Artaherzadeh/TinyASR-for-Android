@@ -48,6 +48,7 @@ mod par;
 mod pool;
 mod session;
 mod text;
+mod tinypar;
 mod vad;
 
 use alloc::boxed::Box;
@@ -64,13 +65,10 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Beam width of the full-context pass unless the host sets one ([`Options::beam`], [`Transcription::new`]); 1 is greedy.
 pub const DEFAULT_BEAM: usize = 4;
 
-/// Version of the library (its API and the model files it reads: TZF7, which may set per-model VAD thresholds
-/// `"vad_on"` / `"vad_off"`, plus Silero VAD v5 and v6 support; TZF6, whose languages carry their writing rules
-/// (timed units per character for Chinese, its own sentence ends); TZF5, which may give the first token block to the
-/// first language alone (a model without English); TZF4, TZF3 plus a per-language decoder vector so a dialect code
-/// shapes the output; TZF3, which names its languages; the older TZF1/TZF2); C: `tinyasr_version()`.
+/// Version of the library (its API and the model files it reads: 8 adds optional `tinypar` TPAR4 paragraph / line-break
+/// formatting via `Models::set_para` / `tinyasr_set_para`, plus TZF7/6/5/4/3/2/1 and Silero VAD v5/v6); C: `tinyasr_version()`.
 pub fn version() -> u32 {
-    7
+    8
 }
 
 /// The languages a recognition may use, as the host allows them (codes, any case: BCP 47 tags are case-insensitive;
@@ -98,6 +96,8 @@ pub struct Word {
 pub enum Event {
     /// Final words, after all earlier ones; they never change.
     Commit(Vec<Word>),
+    /// Replaces all committed words of the session (emitted at `finish` when `tinypar` is loaded, formatted with full context).
+    Replace(Vec<Word>),
     /// The words not final yet, replacing the previous `Partial`: `open` from the full-context re-decode, `tail` from
     /// the streaming pass after it (newest, least sure).
     Partial { open: Vec<Word>, tail: Vec<Word> },
@@ -120,6 +120,7 @@ pub struct Files<'a> {
 pub struct Models {
     asr: model::Model,
     vad: Vad,
+    pub(crate) para: Option<tinypar::TinyPar>,
     #[cfg(feature = "std")]
     exec: Option<alloc::sync::Arc<par::Exec>>,
 }
@@ -129,9 +130,19 @@ impl Models {
         Ok(Models {
             asr: crate::model::Model::from_bytes(f.asr)?,
             vad: Vad::from_onnx(f.vad)?,
+            para: None,
             #[cfg(feature = "std")]
             exec: None,
         })
+    }
+
+    /// Bind an optional `tinypar` paragraph / line-break model (`.tpar`, uncompressed). `None` disables paragraphing.
+    pub fn set_para(&mut self, para: Option<&[u8]>) -> Result<(), &'static str> {
+        self.para = match para {
+            Some(bytes) if !bytes.is_empty() => Some(tinypar::TinyPar::from_bytes(bytes)?),
+            _ => None,
+        };
+        Ok(())
     }
 
     /// Run the bigger steps on up to `threads` threads (1, the default: only the calling one). The extra threads

@@ -88,7 +88,7 @@ function withPcm(a, f) {
   new Float32Array(MEM.buffer, p, a.length).set(a);
   try { return f(p); } finally { x.tinyasr_dealloc(p, a.length * 4); }
 }
-let vad = null;
+let vad = null, para = null;
 
 function load(file, buf) {
   if (models[file]) return;
@@ -97,6 +97,11 @@ function load(file, buf) {
   free(a); free(v);
   const e = str(err); x.tinyasr_dealloc(err, 256);
   if (!m) throw new Error(e || "could not load " + file);
+  if (para) {
+    const pb = put(para), pe = x.tinyasr_alloc(256);
+    x.tinyasr_set_para(m, pb[0], pb[1], pe, 256);
+    free(pb); x.tinyasr_dealloc(pe, 256);
+  }
   if (H) x.tinyasr_set_parallel_for(m, x.tinyasr_web_parallel_for(), 0, H + 1);
   models[file] = m;
 }
@@ -112,6 +117,7 @@ onmessage = ev => {
     if (m.type === "init") {
       const now = () => performance.now() / 1000;
       vad = new Uint8Array(m.vad);
+      para = m.para ? new Uint8Array(m.para) : null;
       if (m.mt && m.threads > 1 && self.crossOriginIsolated) {
         MEM = new WebAssembly.Memory({ initial: 1024, maximum: 16384, shared: true });  // the limits of build.sh
         const mod = new WebAssembly.Module(m.mt);
@@ -349,14 +355,15 @@ async function boot() {
   const get = f => fetch(f).then(r => { if (!r.ok) throw new Error(`${f}: ${r.status}`); return r.arrayBuffer(); });
   // the relaxed-SIMD build where the browser has it (the same results, faster), else the plain one
   const pick = name => get(name + "-relaxed.wasm").catch(() => null).then(b => b && WebAssembly.validate(b) ? b : get(name + ".wasm"));
-  const [wasm, vad, mt] = await Promise.all([
+  const [wasm, vad, para, mt] = await Promise.all([
     pick("tinyasr"),
     fetchModelFile(BASE + "silero_vad.onnx").then(r => r.arrayBuffer()).then(gunzip),
+    fetchModelFile(BASE + "tinypar.tpar").then(r => r.arrayBuffer()).then(gunzip).catch(() => null),
     threads > 1 ? pick("tinyasr-mt").catch(() => null) : null,
   ]);
   worker = new Worker(URL.createObjectURL(new Blob([$("worker-src").textContent], { type: "text/javascript" })));
   worker.onmessage = onWorker;
-  worker.postMessage({ type: "init", wasm, vad, mt, threads, helper: $("helper-src").textContent }, [wasm, vad].concat(mt ? [mt] : []));
+  worker.postMessage({ type: "init", wasm, vad, para, mt, threads, helper: $("helper-src").textContent }, [wasm, vad].concat(para ? [para] : []).concat(mt ? [mt] : []));
 }
 
 // download a model (with progress) and hand it to the worker; resolves once it is loaded there
@@ -385,8 +392,11 @@ function getModel(i) {
 // clickable (play from there) and highlighted during playback once that paragraph has its audio
 function spans(ws, pi) {
   const click = pi !== undefined && paraSrc[pi];
-  return ws.map((w, i) => (i && !w.join ? " " : "") +
-    (click ? `<span class="w click" data-t="${w.start.toFixed(2)}" data-p="${pi}">${esc(w.text)}</span>` : esc(w.text))).join("");
+  return ws.map((w, i) => {
+    if (w.text === "\n" || w.text === "\n\n") return w.text;
+    return (i && !w.join ? " " : "") +
+      (click ? `<span class="w click" data-t="${w.start.toFixed(2)}" data-p="${pi}">${esc(w.text)}</span>` : esc(w.text));
+  }).join("");
 }
 let follow = true;
 $("out").addEventListener("scroll", () => { const o = $("out"); follow = o.scrollTop + o.clientHeight >= o.scrollHeight - 40; });
@@ -427,6 +437,8 @@ function onWorker(ev) {
     for (const e of m.ev) {
       if (e.type === "commit") {
         paras[paras.length - 1].push(...e.words); renderFrozen(); openW = []; tail = [];
+      } else if (e.type === "replace") {
+        const cur = paras[paras.length - 1]; cur.splice(0, cur.length, ...e.words); renderFrozen(); openW = []; tail = [];
       } else if (e.type === "partial") { openW = e.open; tail = e.tail; }
       else if (e.type === "language" && recording) status(`Listening… language: ${esc(langName(e.lang))}`);
     }

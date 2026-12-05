@@ -103,6 +103,11 @@ pub fn events_json(ev: &[Event]) -> String {
                 words(w, &mut o);
                 o.push('}');
             }
+            Event::Replace(w) => {
+                o.push_str("{\"type\":\"replace\",\"words\":");
+                words(w, &mut o);
+                o.push('}');
+            }
             Event::Partial { open, tail } => {
                 o.push_str("{\"type\":\"partial\",\"open\":");
                 words(open, &mut o);
@@ -161,6 +166,38 @@ pub unsafe extern "C" fn tinyasr_load(
                 }
             }
             core::ptr::null_mut()
+        }
+    }
+}
+
+/// Bind an optional `tinypar` paragraph / line-break model (.tpar, uncompressed, copied).
+/// Pass null (or len 0) to disable paragraphing. Returns 1 on success, 0 on failure (reason in `err`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_set_para(
+    m: *mut Models,
+    para: *const u8,
+    para_len: usize,
+    err: *mut c_char,
+    err_len: usize,
+) -> i32 {
+    // SAFETY: m is null or came from tinyasr_load, and no session or file uses it at the moment.
+    let Some(m) = (unsafe { m.as_mut() }) else {
+        return 0;
+    };
+    // SAFETY: caller passes valid (pointer, length) pair or null.
+    let data = unsafe { bytes(para, para_len) }.filter(|b| !b.is_empty());
+    match m.set_para(data) {
+        Ok(()) => 1,
+        Err(e) => {
+            if !err.is_null() && err_len > 0 {
+                let n = e.len().min(err_len - 1);
+                // SAFETY: err has err_len bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(e.as_ptr(), err as *mut u8, n);
+                    *err.add(n) = 0;
+                }
+            }
+            0
         }
     }
 }
