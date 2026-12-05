@@ -193,47 +193,72 @@ impl TinyPar {
             return Err("not a TPAR4 paragraph model");
         }
         let hlen = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
-        if 12 + hlen > data.len() {
-            return Err("truncated TPAR4 header");
+        if hlen > data.len() - 12 || hlen > 1024 * 1024 {
+            return Err("truncated or oversized TPAR4 header");
         }
         let hdr = core::str::from_utf8(&data[12..12 + hlen]).map_err(|_| "invalid TPAR4 header utf8")?;
         let lang_list = find_json_str_array(hdr, "lang_list").ok_or("missing lang_list")?;
+        if lang_list.is_empty() || lang_list.len() > 512 {
+            return Err("invalid TPAR4 lang_list");
+        }
         let tau_pp = find_json_f32(hdr, "tau_pp").unwrap_or(0.34);
         let tau_nl = find_json_f32(hdr, "tau_nl").unwrap_or(0.45);
+        if !tau_pp.is_finite() || !tau_nl.is_finite() {
+            return Err("non-finite TPAR4 thresholds");
+        }
+        let tau_pp = tau_pp.clamp(0.05, 0.95);
+        let tau_nl = tau_nl.clamp(0.05, 0.95);
         let specs = parse_tensors_header(hdr).ok_or("invalid TPAR4 tensors header")?;
+        if specs.is_empty() || specs.len() > 256 {
+            return Err("invalid TPAR4 tensor count");
+        }
 
         let mut off = 12 + hlen;
         let mut emb_q4: Option<Vec<u8>> = None;
         let mut emb_sc: Option<Vec<f32>> = None;
         let mut map: Vec<(String, Vec<f32>)> = Vec::with_capacity(specs.len());
         for sp in &specs {
+            if sp.numel == 0 || sp.numel > 2_000_000 {
+                return Err("invalid TPAR4 tensor numel");
+            }
             if sp.name == "emb.weight" && sp.is_q4 && sp.numel == NUM_BUCKETS * EMB_DIM {
-                if off + sp.n_packed + sp.n_scales > data.len() || sp.n_packed != NUM_BUCKETS * 32 || sp.n_scales != NUM_BUCKETS * 2 {
+                let end = off.checked_add(sp.n_packed).and_then(|x| x.checked_add(sp.n_scales)).ok_or("TPAR4 offset overflow")?;
+                if end > data.len() || sp.n_packed != NUM_BUCKETS * 32 || sp.n_scales != NUM_BUCKETS * 2 {
                     return Err("truncated TPAR4 emb tensor");
                 }
                 emb_q4 = Some(data[off..off + sp.n_packed].to_vec());
-                let sc_bytes = &data[off + sp.n_packed..off + sp.n_packed + sp.n_scales];
+                let sc_bytes = &data[off + sp.n_packed..end];
                 let mut sc = Vec::with_capacity(NUM_BUCKETS);
                 for g in 0..NUM_BUCKETS {
-                    sc.push(f16_to_f32(u16::from_le_bytes([sc_bytes[2 * g], sc_bytes[2 * g + 1]])));
+                    let v = f16_to_f32(u16::from_le_bytes([sc_bytes[2 * g], sc_bytes[2 * g + 1]]));
+                    if !v.is_finite() {
+                        return Err("non-finite TPAR4 emb scale");
+                    }
+                    sc.push(v);
                 }
                 emb_sc = Some(sc);
-                off += sp.n_packed + sp.n_scales;
+                off = end;
                 continue;
             }
             let mut vals = Vec::with_capacity(sp.numel);
             if sp.is_q4 {
-                if off + sp.n_packed + sp.n_scales > data.len() {
+                let end = off.checked_add(sp.n_packed).and_then(|x| x.checked_add(sp.n_scales)).ok_or("TPAR4 offset overflow")?;
+                let need_groups = sp.numel.div_ceil(64);
+                let need_packed = sp.numel.div_ceil(2);
+                if end > data.len() || sp.n_packed < need_packed || sp.n_scales % 2 != 0 || sp.n_scales / 2 < need_groups {
                     return Err("truncated TPAR4 q4 tensor");
                 }
                 let packed = &data[off..off + sp.n_packed];
-                let sc_bytes = &data[off + sp.n_packed..off + sp.n_packed + sp.n_scales];
-                off += sp.n_packed + sp.n_scales;
+                let sc_bytes = &data[off + sp.n_packed..end];
+                off = end;
                 let n_groups = sp.n_scales / 2;
                 let mut scales = Vec::with_capacity(n_groups);
                 for g in 0..n_groups {
-                    let bits = u16::from_le_bytes([sc_bytes[2 * g], sc_bytes[2 * g + 1]]);
-                    scales.push(f16_to_f32(bits));
+                    let v = f16_to_f32(u16::from_le_bytes([sc_bytes[2 * g], sc_bytes[2 * g + 1]]));
+                    if !v.is_finite() {
+                        return Err("non-finite TPAR4 scale");
+                    }
+                    scales.push(v);
                 }
                 let mut idx = 0usize;
                 for &byte in packed {
@@ -251,14 +276,19 @@ impl TinyPar {
                     idx += 1;
                 }
             } else {
-                if off + sp.n_bytes > data.len() || sp.n_bytes != sp.numel * 2 {
+                let expect_bytes = sp.numel.checked_mul(2).ok_or("TPAR4 size overflow")?;
+                let end = off.checked_add(sp.n_bytes).ok_or("TPAR4 offset overflow")?;
+                if end > data.len() || sp.n_bytes != expect_bytes {
                     return Err("truncated TPAR4 f16 tensor");
                 }
-                let raw = &data[off..off + sp.n_bytes];
-                off += sp.n_bytes;
+                let raw = &data[off..end];
+                off = end;
                 for i in 0..sp.numel {
-                    let bits = u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
-                    vals.push(f16_to_f32(bits));
+                    let v = f16_to_f32(u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]));
+                    if !v.is_finite() {
+                        return Err("non-finite TPAR4 f16 weight");
+                    }
+                    vals.push(v);
                 }
             }
             map.push((sp.name.clone(), vals));
@@ -909,6 +939,33 @@ mod tests {
             let sum = pr[0] + pr[1] + pr[2];
             assert!((sum - 1.0).abs() < 1e-4, "softmax sum={sum}");
             std::eprintln!("RUST [{i}] p0={:.4} p1={:.4} p2={:.4}", pr[0], pr[1], pr[2]);
+        }
+    }
+
+    #[test]
+    fn tpar4_rejects_corrupt_files() {
+        assert!(TinyPar::from_bytes(&[]).is_err());
+        assert!(TinyPar::from_bytes(b"TPAR4\0\0\0").is_err());
+        // Huge header length
+        let mut bad_hdr = b"TPAR4\0\0\0\xff\xff\xff\xff".to_vec();
+        assert!(TinyPar::from_bytes(&bad_hdr).is_err());
+        // Empty lang_list
+        let js = br#"{"lang_list":[],"tensors":[]}"#;
+        bad_hdr = b"TPAR4\0\0\0".to_vec();
+        bad_hdr.extend_from_slice(&(js.len() as u32).to_le_bytes());
+        bad_hdr.extend_from_slice(js);
+        assert!(TinyPar::from_bytes(&bad_hdr).is_err());
+        // Crafted q4 tensor with n_scales=0 (must return Err, never panic!)
+        let js2 = br#"{"lang_list":["unk"],"tensors":[{"name":"x","dtype":"q4g64","shape":[64,64],"n_packed":2048,"n_scales":0}]}"#;
+        let mut bad_sc = b"TPAR4\0\0\0".to_vec();
+        bad_sc.extend_from_slice(&(js2.len() as u32).to_le_bytes());
+        bad_sc.extend_from_slice(js2);
+        bad_sc.resize(bad_sc.len() + 2048, 0);
+        assert!(TinyPar::from_bytes(&bad_sc).is_err());
+        // Truncated real file
+        if let Ok(bytes) = std::fs::read("/home/uriel/projects/voice/tinypar_v5_q4g64.tpar") {
+            assert!(TinyPar::from_bytes(&bytes[..bytes.len() - 10]).is_err());
+            assert!(TinyPar::from_bytes(&bytes[..100]).is_err());
         }
     }
 }
