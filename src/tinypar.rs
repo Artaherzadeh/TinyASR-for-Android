@@ -21,6 +21,8 @@ const HEAD_DIM: usize = D_MODEL / N_HEADS; // 40
 const FFN_DIM: usize = 320;
 const N_LAYERS: usize = 4;
 const MAX_POS: usize = 64;
+/// Minimum total transcript length (in Unicode chars) before inserting line / paragraph breaks.
+pub(crate) const MIN_PARA_CHARS: usize = 300;
 
 struct Layer {
     qkv_w: Packed,    // [480, 160]
@@ -643,6 +645,7 @@ pub(crate) struct ParaState {
     last_end: Option<f32>,
     para_sents: usize,
     para_chars: usize,
+    total_chars: usize,
 }
 
 impl ParaState {
@@ -653,6 +656,7 @@ impl ParaState {
             last_end: None,
             para_sents: 0,
             para_chars: 0,
+            total_chars: 0,
         }
     }
 
@@ -677,12 +681,15 @@ impl ParaState {
         let pause = self.last_end.map(|pe| (start - pe).max(0.0));
         self.last_end = Some(end);
 
+        let sent_chars = sent_text.chars().count();
+        self.total_chars += sent_chars;
+
         // First sentence of the entire recording: never insert a break before it.
         if self.hist_sents.is_empty() {
-            self.hist_sents.push(sent_text.clone());
+            self.hist_sents.push(sent_text);
             self.hist_pauses.push(None);
             self.para_sents = 1;
-            self.para_chars = sent_text.chars().count();
+            self.para_chars = sent_chars;
             return ws;
         }
 
@@ -692,8 +699,15 @@ impl ParaState {
             self.hist_pauses.remove(0);
         }
         let cur_idx = self.hist_sents.len();
-        self.hist_sents.push(sent_text.clone());
+        self.hist_sents.push(sent_text);
         self.hist_pauses.push(pause);
+
+        // Skip paragraphing while the transcript is still short (< 300 chars).
+        if self.total_chars < MIN_PARA_CHARS {
+            self.para_sents += 1;
+            self.para_chars += sent_chars;
+            return ws;
+        }
 
         let mut s_refs: Vec<&str> = self.hist_sents.iter().map(String::as_str).collect();
         let mut p_refs: Vec<Option<f32>> = self.hist_pauses.clone();
@@ -726,12 +740,12 @@ impl ParaState {
 
         if brk == 0 {
             self.para_sents += 1;
-            self.para_chars += sent_text.chars().count();
+            self.para_chars += sent_chars;
             return ws;
         }
 
         self.para_sents = 1;
-        self.para_chars = sent_text.chars().count();
+        self.para_chars = sent_chars;
         let mut out = Vec::with_capacity(ws.len() + 1);
         out.push(Word {
             text: String::from(if brk == 2 { "\n\n" } else { "\n" }),
@@ -765,6 +779,10 @@ impl TinyPar {
             return non_empty.into_iter().next().unwrap();
         }
         let sents: Vec<String> = non_empty.iter().map(|ws| join_words(ws)).collect();
+        let total_chars: usize = sents.iter().map(|s| s.chars().count()).sum();
+        if total_chars < MIN_PARA_CHARS {
+            return non_empty.into_iter().flatten().collect();
+        }
         let mut pauses: Vec<Option<f32>> = Vec::with_capacity(n);
         pauses.push(None);
         for i in 1..n {
