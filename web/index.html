@@ -254,6 +254,8 @@ const MODELS = [
   { file: "pl-cs-sk.tzf", name: "Polish, Czech, Slovak", langs: ["pl", "cs", "sk"], mb: 31.8 },
   // South Slavic (TZF7, tinyasr 9: Zapformer c6 NO LSTM, strict per-code script/diacritic isolation + dual-script Serbian Cyrillic/Latin)
   { file: "bg-sr-hr-bs-sl-mk.tzf", name: "Bulgarian, Serbian, Croatian, Bosnian, Slovenian, Macedonian", langs: ["bg", "sr", "sr_latn", "hr", "bs", "sl", "mk"], mb: 35.8 },
+  // Korean (TZF7, tinyasr 9: Zapformer c6 NO LSTM, Hangul + inline English tech/brands + ITN)
+  { file: "ko.tzf", name: "Korean", langs: ["ko"], mb: 36.0 },
 ];
 // fetches name.gz, or name itself when there's no .gz
 async function fetchModelFile(name) {
@@ -282,7 +284,8 @@ const MODEL_OF = { en: 0, ru: 0, uk: 0, es: 1, it: 1, pt: 1, uz: 2, fa: 3, km: 4
   hi: MODELS.findIndex(m => m.file === "hi-mr-ur.tzf"), mr: MODELS.findIndex(m => m.file === "hi-mr-ur.tzf"), ur: MODELS.findIndex(m => m.file === "hi-mr-ur.tzf"),
   pl: MODELS.findIndex(m => m.file === "pl-cs-sk.tzf"), cs: MODELS.findIndex(m => m.file === "pl-cs-sk.tzf"), sk: MODELS.findIndex(m => m.file === "pl-cs-sk.tzf"),
   bg: MODELS.findIndex(m => m.file === "bg-sr-hr-bs-sl-mk.tzf"), sr: MODELS.findIndex(m => m.file === "bg-sr-hr-bs-sl-mk.tzf"), hr: MODELS.findIndex(m => m.file === "bg-sr-hr-bs-sl-mk.tzf"),
-  bs: MODELS.findIndex(m => m.file === "bg-sr-hr-bs-sl-mk.tzf"), sl: MODELS.findIndex(m => m.file === "bg-sr-hr-bs-sl-mk.tzf"), mk: MODELS.findIndex(m => m.file === "bg-sr-hr-bs-sl-mk.tzf") };
+  bs: MODELS.findIndex(m => m.file === "bg-sr-hr-bs-sl-mk.tzf"), sl: MODELS.findIndex(m => m.file === "bg-sr-hr-bs-sl-mk.tzf"), mk: MODELS.findIndex(m => m.file === "bg-sr-hr-bs-sl-mk.tzf"),
+  ko: MODELS.findIndex(m => m.file === "ko.tzf") };
 // tinylid runs once the speech heard so far (pauses not counted) is this long; its top language counts when this sure.
 // Later checks hear more and can still correct an earlier verdict (a short window is often unsure or wrong).
 const LID_AT = [[1, 0.85], [2, 0.75], [5, 0.6], [10, 0.6], [20, 0.6]];

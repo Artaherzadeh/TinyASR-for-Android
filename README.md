@@ -60,6 +60,7 @@ WER %, second pass (beam 4) / streaming (greedy)
 |  |  | Bosnian | 8.99 / 13.11 | — |
 |  |  | Slovenian | 11.17 / 16.39 | 9.41 / 14.36 |
 |  |  | Macedonian | 6.08 / 7.95 | 6.12 / 9.21 |
+| `ko` (66M) | 36.0 MiB | Korean (CER) | 5.63 / 6.82 | 5.49 / 7.43 |
 
 ### License
 
