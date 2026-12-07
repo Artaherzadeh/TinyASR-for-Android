@@ -263,6 +263,8 @@ To rebuild `arm64-v8a` or add `x86_64` / `armeabi-v7a`:
 
 ```text
 TinyASR-for-Android/
+├── LICENSE                                 # GNU GPL v3.0 full license text
+├── NOTICE                                  # GPLv3 Section 7(b) attribution & authorization notice
 ├── models/                                 # 15 ASR packs (.tzf.gz) + Silero VAD + tinylid + tinypar
 ├── rust-bundle/                            # Combined Cargo crate (tinyasr + tinylid staticlib)
 ├── scripts/
@@ -289,5 +291,21 @@ TinyASR-for-Android/
 
 ## License & Attribution
 
-- **`tinyasr`** and **`tinylid`** are licensed under **GNU GPL-3.0-or-later** — copyright [dkaraush](https://github.com/dkaraush/tinyasr) / [tinylid](https://github.com/dkaraush/tinylid). Because this Android wrapper statically links `tinyasr` and `tinylid`, this repository is distributed under **GPL-3.0-or-later**.
-- **Silero VAD** (`silero_vad.onnx`) is licensed under the **MIT License** ([snakers4/silero-vad](https://github.com/snakers4/silero-vad)).
+This Android port was created and published with the **permission and authorization of the original creator, Dmytro Karaush ([@dkaraush](https://github.com/dkaraush))**.
+
+- **License:** **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+- **Upstream Projects:** Licensing for the core `tinyasr` and `tinylid` libraries and models belongs to **Dmytro Karaush ([@dkaraush](https://github.com/dkaraush))**. If you use the upstream projects directly, follow the licensing terms in [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) and [`dkaraush/tinylid`](https://github.com/dkaraush/tinylid).
+- **Using This Android Port:** Free to use under **GNU GPL v3.0 or later**, provided you:
+  1. **Use an open-source license compatible with GPL-3.0-or-later** for any distributed app or derivative project that incorporates this library or its models.
+  2. **Respect and credit the original creator** — **Dmytro Karaush ([@dkaraush](https://github.com/dkaraush))** — with links to [`tinyasr`](https://github.com/dkaraush/tinyasr) and [`tinylid`](https://github.com/dkaraush/tinylid).
+  3. **Credit this Android port and its author on your product page / app credits** (per GPLv3 Section 7(b) attribution notices): **[@Artaherzadeh](https://github.com/Artaherzadeh)** — **[TinyASR-for-Android](https://github.com/Artaherzadeh/TinyASR-for-Android)**.
+- **Silero VAD** (`silero_vad.onnx`): Licensed under the **MIT License** ([snakers4/silero-vad](https://github.com/snakers4/silero-vad)).
+
+### Credits
+
+- **Android Port:** [@Artaherzadeh](https://github.com/Artaherzadeh)
+- **Android Port Repository:** [https://github.com/Artaherzadeh/TinyASR-for-Android](https://github.com/Artaherzadeh/TinyASR-for-Android)
+- **Original Author:** Dmytro Karaush ([@dkaraush](https://github.com/dkaraush))
+  - [`tinyasr`](https://github.com/dkaraush/tinyasr)
+  - [`tinylid`](https://github.com/dkaraush/tinylid)
+- **License:** GNU GPL v3.0 or later ([LICENSE](LICENSE))

@@ -1,0 +1,26 @@
+TinyASR for Android
+https://github.com/Artaherzadeh/TinyASR-for-Android
+
+This Android port was created and published with the permission and authorization
+of the original creator, Dmytro Karaush (@dkaraush).
+
+License:
+  GNU General Public License v3.0 or later (GPL-3.0-or-later).
+  See the LICENSE file for the full license text.
+
+Required Attribution Notices (GPLv3 Section 7(b)):
+  Using this Android port is free for open-source projects under GPL-3.0-or-later.
+  Any application, derivative work, or product page using this Android port must:
+    1. Comply with GNU GPL v3.0 or later (open-source distribution).
+    2. Preserve attribution to the original author and upstream projects:
+         Dmytro Karaush (@dkaraush) — https://github.com/dkaraush
+         - tinyasr: https://github.com/dkaraush/tinyasr
+         - tinylid: https://github.com/dkaraush/tinylid
+    3. Preserve attribution to this Android port and its author on the product
+       page / credits:
+         Android Port: @Artaherzadeh — https://github.com/Artaherzadeh
+         Repository:   https://github.com/Artaherzadeh/TinyASR-for-Android
+
+Third-Party Components:
+  - Silero VAD (silero_vad.onnx): MIT License
+    https://github.com/snakers4/silero-vad
