@@ -1,7 +1,8 @@
 param(
     [string[]]$Abis = @("arm64-v8a"),
     [int]$ApiLevel = 26,
-    [string]$NdkPath = ""
+    [string]$NdkPath = "",
+    [string]$LocalTinyAsrPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,6 +11,7 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Resolve-Path (Join-Path $ScriptDir "..")
 $BundleDir = Join-Path $RepoRoot "rust-bundle"
 $PrebuiltRoot = Join-Path $RepoRoot "tinyasr-android\src\main\cpp\prebuilt"
+$IncludeDir = Join-Path $RepoRoot "tinyasr-android\src\main\cpp\include"
 
 $CargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
 if ((Test-Path $CargoBin) -and ($env:PATH -notlike "*$CargoBin*")) {
@@ -55,6 +57,48 @@ foreach ($tool in @($Lld, $Objcopy, $Ar)) {
     if (-not (Test-Path $tool)) { throw "Required NDK tool missing: $tool" }
 }
 
+$CargoArgs = @("build", "--lib", "--release")
+$RemapFlags = @("--remap-path-prefix=$RepoRoot=tinyasr-android")
+if ($env:USERPROFILE) {
+    $RemapFlags += "--remap-path-prefix=$($env:USERPROFILE)=~"
+}
+$TempManifestDir = $null
+if (-not [string]::IsNullOrWhiteSpace($LocalTinyAsrPath)) {
+    $ResolvedUpstream = (Resolve-Path $LocalTinyAsrPath).Path
+    $SlashUpstream = $ResolvedUpstream.Replace('\', '/')
+    $SlashLibRs = (Join-Path $BundleDir "src\lib.rs").Replace('\', '/')
+    $TempManifestDir = Join-Path ([System.IO.Path]::GetTempPath()) "tinyasr-android-build-$PID"
+    New-Item -ItemType Directory -Force -Path $TempManifestDir | Out-Null
+    $TempManifest = Join-Path $TempManifestDir "Cargo.toml"
+    Set-Content -Path $TempManifest -Encoding UTF8 -Value @"
+[package]
+name = "tinyasr_android_bundle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib"]
+path = "$SlashLibRs"
+
+[dependencies]
+tinyasr = { path = "$SlashUpstream", default-features = false, features = ["std", "c-api"] }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "thin"
+panic = "abort"
+debug = false
+incremental = false
+"@
+    $CargoArgs += @("--manifest-path", $TempManifest, "--target-dir", (Join-Path $BundleDir "target"))
+    $RemapFlags += "--remap-path-prefix=$ResolvedUpstream=tinyasr"
+    $RemapFlags += "--remap-path-prefix=$TempManifestDir=tinyasr-android"
+}
+
 Write-Host "Building TinyASR + TinyLID Android Rust bundle"
 Write-Host "  rustc: $(rustc --version)"
 Write-Host "  NDK:   $NdkPath"
@@ -92,10 +136,10 @@ try {
         Set-Item -Path "Env:CC_${targetCcKey}" -Value $clang
         Set-Item -Path "Env:AR_${targetCcKey}" -Value $Ar
         $env:CARGO_INCREMENTAL = "0"
-        $env:RUSTFLAGS = "-Cdebuginfo=0 $extraRustFlags".Trim()
+        $env:RUSTFLAGS = ("-Cdebuginfo=0 " + ($RemapFlags -join " ") + " " + $extraRustFlags).Trim()
 
         Write-Host "`n==> Compiling $abi ($rustTarget)..."
-        & cargo build --lib --release --target $rustTarget
+        & cargo @CargoArgs --target $rustTarget
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed for $abi ($rustTarget)" }
 
         $rawArchive = Join-Path $BundleDir "target\$rustTarget\release\libtinyasr_android_bundle.a"
@@ -123,4 +167,15 @@ try {
     }
 } finally {
     Pop-Location
+    if ($TempManifestDir -and (Test-Path $TempManifestDir)) {
+        Remove-Item -Recurse -Force $TempManifestDir -ErrorAction SilentlyContinue
+    }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($LocalTinyAsrPath)) {
+    $ResolvedUpstream = (Resolve-Path $LocalTinyAsrPath).Path
+    New-Item -ItemType Directory -Force -Path $IncludeDir | Out-Null
+    Copy-Item -Force (Join-Path $ResolvedUpstream "include\tinyasr.h") (Join-Path $IncludeDir "tinyasr.h")
+    Copy-Item -Force (Join-Path $ResolvedUpstream "include\tinylid.h") (Join-Path $IncludeDir "tinylid.h")
+    Write-Host "Copied C headers to $IncludeDir"
 }

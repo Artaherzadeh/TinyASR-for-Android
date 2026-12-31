@@ -5,6 +5,7 @@ import io.tinyasr.android.audio.PcmAudioCapture
 import io.tinyasr.android.jni.TinyLidNative
 import io.tinyasr.android.model.TinyAsrModelManifest
 import java.util.Arrays
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.log10
 import kotlin.math.max
@@ -16,14 +17,19 @@ import kotlinx.coroutines.withContext
 data class LidVerdict(
     val language: String,
     val probability: Float,
+    val normalizedProbability: Float,
+    val otherProbability: Float,
     val isConfident: Boolean,
     val speechMs: Int,
     val inferenceMs: Long,
+    val scoresSummary: String,
 )
 
 /**
  * Runs on-device spoken language identification (`tinylid`) on a dedicated unpinned thread
- * so it never contends with `tinyasr` on big cores.
+ * so it never contends with `tinyasr` on big cores. Uses native Silero VAD (`tinylid_speech`)
+ * to strip silence, music, and background noise before running the parallel ARM64
+ * `tinylid_predict_parallel` path, falling back to an energy gate only if VAD is absent.
  */
 internal class TinyLidClassifier {
     private val dispatcher = Executors.newSingleThreadExecutor { r ->
@@ -31,69 +37,146 @@ internal class TinyLidClassifier {
     }.asCoroutineDispatcher()
 
     /**
-     * Filters [pcm16] to speech frames only, caps at 30 s, runs `tinylid_predict` +
-     * `tinylid_restrict`, and returns the top class verdict.
+     * Extracts speech-only audio (via native Silero VAD when attached, otherwise an energy gate),
+     * caps at [maxSpeechMs], runs `tinylid_predict_parallel` + `tinylid_restrict`, and returns
+     * the top language verdict among [allowedLanguages].
      */
     suspend fun classify(
         loadedLid: LoadedLidModel,
         pcm16: ByteArray,
         allowedLanguages: List<String>,
         minSpeechMs: Int,
+        maxSpeechMs: Int = DEFAULT_MAX_SPEECH_MS,
         minConfidenceOverride: Float? = null,
     ): LidVerdict? = withContext(dispatcher) {
-        val speech = extractSpeechOnly(pcm16)
-        val len = min(speech.size, MAX_SPEECH_BYTES)
-        val speechMs = len / PcmAudioCapture.BYTES_PER_MS
-        if (speechMs < minSpeechMs || len < 2) {
-            return@withContext null
-        }
-
+        val clampedMaxMs = maxSpeechMs.coerceIn(1_000, 30_000)
         val probs = FloatArray(loadedLid.languages.size)
         val t0 = SystemClock.elapsedRealtime()
-        val ok = TinyLidNative.nativePredictPcm16(
+
+        // Prefer native Silero VAD speech extraction + parallel prediction.
+        var speechMs = TinyLidNative.nativePredictSpeechPcm16(
             modelHandle = loadedLid.handle,
-            pcmBytes = speech,
+            pcmBytes = pcm16,
             offset = 0,
-            length = len,
+            length = pcm16.size,
+            minSpeechMs = minSpeechMs,
+            maxSpeechMs = clampedMaxMs,
             exact = false,
             probsOut = probs,
         )
-        if (!ok) return@withContext null
+        if (speechMs == 0) {
+            return@withContext null
+        }
+        if (speechMs < 0) {
+            // Fallback if Silero VAD was not attached to the LID handle.
+            val maxBytes = clampedMaxMs * PcmAudioCapture.BYTES_PER_MS
+            val speech = extractSpeechOnly(pcm16)
+            val len = min(speech.size, maxBytes)
+            speechMs = len / PcmAudioCapture.BYTES_PER_MS
+            if (speechMs < minSpeechMs || len < 2) {
+                return@withContext null
+            }
+            val ok = TinyLidNative.nativePredictPcm16(
+                modelHandle = loadedLid.handle,
+                pcmBytes = speech,
+                offset = 0,
+                length = len,
+                exact = false,
+                probsOut = probs,
+            )
+            if (!ok) return@withContext null
+        }
 
-        val allowedCsv = allowedLanguages
-            .map(TinyAsrModelManifest::normalizeBaseLang)
-            .distinct()
-            .joinToString(",")
+        val normalizedAllowed = allowedLanguages.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val allowedCsv = normalizedAllowed.joinToString(",")
         if (allowedCsv.isNotEmpty()) {
             TinyLidNative.nativeRestrict(loadedLid.handle, probs, allowedCsv)
         }
         val elapsedMs = SystemClock.elapsedRealtime() - t0
 
-        var topIdx = 0
-        for (i in 1 until probs.size) {
-            if (probs[i] > probs[topIdx]) topIdx = i
+        val allowedExactLower = normalizedAllowed.map { it.lowercase(Locale.US) }.toSet()
+        val allowedBaseSet = normalizedAllowed.map(TinyAsrModelManifest::normalizeBaseLang).toSet()
+        var topAllowedLang: String? = null
+        var topAllowedProb = 0f
+        var allowedSum = 0f
+        var otherProb = 0f
+        val summaryParts = ArrayList<String>(normalizedAllowed.size + 1)
+
+        for (i in loadedLid.languages.indices) {
+            val code = loadedLid.languages[i]
+            val p = probs[i]
+            if (code == "other" || code == "nospeech") {
+                otherProb += p
+            } else if (allowedExactLower.isEmpty() ||
+                code.lowercase(Locale.US) in allowedExactLower ||
+                TinyAsrModelManifest.normalizeBaseLang(code) in allowedBaseSet
+            ) {
+                allowedSum += p
+                summaryParts.add(String.format(Locale.US, "%s=%.2f", code, p))
+                if (p > topAllowedProb) {
+                    topAllowedProb = p
+                    topAllowedLang = code
+                }
+            }
         }
-        val lang = loadedLid.languages.getOrNull(topIdx) ?: return@withContext null
-        val p = probs[topIdx]
-        val isRealLang = lang != "other" && lang != "nospeech"
+        summaryParts.add(String.format(Locale.US, "other=%.2f", otherProb))
+        val summary = summaryParts.joinToString(" ")
+
+        val normalizedTop = if (allowedSum > 1e-4f) topAllowedProb / allowedSum else 0f
         val threshold = minConfidenceOverride ?: minConfidenceForSpeechMs(speechMs)
 
+        val rawConfident = topAllowedLang != null && topAllowedProb >= threshold
+        val normalizedConfident = topAllowedLang != null &&
+            speechMs >= 1_500 &&
+            allowedSum >= MIN_ALLOWED_MASS_FOR_NORMALIZED &&
+            topAllowedProb >= MIN_TOP_RAW_FOR_NORMALIZED &&
+            normalizedTop >= max(threshold, MIN_NORMALIZED_DOMINANCE)
+
+        val pickedLang = if (topAllowedLang != null && (rawConfident || normalizedConfident || topAllowedProb >= otherProb)) {
+            topAllowedLang
+        } else {
+            "other"
+        }
+        val pickedRaw = if (pickedLang == "other") otherProb else topAllowedProb
+
         LidVerdict(
-            language = lang,
-            probability = p,
-            isConfident = isRealLang && p >= threshold,
+            language = pickedLang,
+            probability = pickedRaw,
+            normalizedProbability = if (pickedLang == "other") 0f else normalizedTop,
+            otherProbability = otherProb,
+            isConfident = rawConfident || normalizedConfident,
             speechMs = speechMs,
             inferenceMs = elapsedMs,
+            scoresSummary = summary,
         )
     }
 
-    suspend fun measureSpeechMs(pcm16: ByteArray): Int = withContext(dispatcher) {
-        min(extractSpeechOnly(pcm16).size, MAX_SPEECH_BYTES) / PcmAudioCapture.BYTES_PER_MS
+    suspend fun measureSpeechMs(
+        loadedLid: LoadedLidModel,
+        pcm16: ByteArray,
+        maxSpeechMs: Int = DEFAULT_MAX_SPEECH_MS,
+    ): Int = withContext(dispatcher) {
+        val clampedMaxMs = maxSpeechMs.coerceIn(1_000, 30_000)
+        val nativeMs = TinyLidNative.nativeSpeechMsPcm16(
+            modelHandle = loadedLid.handle,
+            pcmBytes = pcm16,
+            offset = 0,
+            length = pcm16.size,
+            maxSpeechMs = clampedMaxMs,
+        )
+        if (nativeMs >= 0) {
+            return@withContext nativeMs
+        }
+        val maxBytes = clampedMaxMs * PcmAudioCapture.BYTES_PER_MS
+        min(extractSpeechOnly(pcm16).size, maxBytes) / PcmAudioCapture.BYTES_PER_MS
     }
 
     companion object {
-        private const val MAX_SPEECH_BYTES = 30_000 * PcmAudioCapture.BYTES_PER_MS
+        const val DEFAULT_MAX_SPEECH_MS = 10_000
         const val SWITCH_CONFIRMED_THRESHOLD = 0.80f
+        private const val MIN_ALLOWED_MASS_FOR_NORMALIZED = 0.12f
+        private const val MIN_TOP_RAW_FOR_NORMALIZED = 0.08f
+        private const val MIN_NORMALIZED_DOMINANCE = 0.85f
         val STEP_THRESHOLDS_MS = intArrayOf(1_000, 2_000, 5_000, 10_000)
 
         fun minConfidenceForSpeechMs(speechMs: Int): Float = when {
@@ -105,7 +188,8 @@ internal class TinyLidClassifier {
         }
 
         /**
-         * Keeps 30 ms frames louder than `noiseFloor + 12 dB` (minimum `-55 dBFS`),
+         * Fallback energy-gate speech extractor used only when Silero VAD is not attached:
+         * keeps 30 ms frames louder than `noiseFloor + 12 dB` (minimum `-55 dBFS`),
          * plus 200 ms padding around active speech frames.
          */
         internal fun extractSpeechOnly(pcm: ByteArray): ByteArray {

@@ -18,6 +18,9 @@ internal object TinyAsrNative {
     external fun nativeVersion(): Int
 
     @JvmStatic
+    external fun nativeBigCoreCount(): Int
+
+    @JvmStatic
     external fun nativePinFast()
 
     @JvmStatic
@@ -38,11 +41,19 @@ internal object TinyAsrNative {
     @JvmStatic
     external fun nativeSessionNew(
         modelsHandle: Long,
-        langs: String?,
-        startLang: String?,
+        lang: String,
         beam: Int,
         lowCpu: Boolean,
     ): Long
+
+    @JvmStatic
+    external fun nativeSessionSetContext(
+        sessionHandle: Long,
+        title: String?,
+        description: String?,
+        caption: String?,
+        score: Float,
+    )
 
     @JvmStatic
     external fun nativeSessionPushPcm16(

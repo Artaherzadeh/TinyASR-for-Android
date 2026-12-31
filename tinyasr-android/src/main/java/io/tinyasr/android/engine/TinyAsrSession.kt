@@ -8,6 +8,12 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 
+/**
+ * Snapshot emitted whenever the speech engine produces new committed or partial transcript words.
+ *
+ * [stableLength] is the prefix length inside [fullText] produced by final commits + full-context
+ * open pass; characters after [stableLength] come from the fast streaming pass and may refine.
+ */
 data class TranscriptUpdate(
     val committed: String,
     val partialOpen: String,
@@ -24,14 +30,20 @@ data class SessionStats(
     val realTimeFactor: Float,
 )
 
+/**
+ * Drives a single native `tinyasr` recognition session on its own big-core-pinned worker thread.
+ */
 internal class TinyAsrSession(
     private val modelsManager: TinyAsrModelsManager,
     private val loadedModel: LoadedAsrModel,
     private val capture: PcmAudioCapture,
-    private val langs: String,
-    private val startLang: String?,
+    private val lang: String,
     private val beam: Int = 0,
     private val lowCpu: Boolean = false,
+    private val contextTitle: String? = null,
+    private val contextDescription: String? = null,
+    private val contextCaption: String? = null,
+    private val contextScore: Float = 0f,
     private val onUpdate: (TranscriptUpdate) -> Unit,
     private val onFinished: (finalText: String, stats: SessionStats) -> Unit,
 ) {
@@ -43,7 +55,7 @@ internal class TinyAsrSession(
     private var partialTail = ""
     private var partialJoin = false
     private var tailJoin = false
-    private var activeLang: String? = startLang ?: langs.substringBefore(',').ifBlank { null }
+    private var activeLang: String? = lang.ifBlank { null }
     private var endOfUtterance = false
 
     private var worker: Thread? = null
@@ -73,17 +85,25 @@ internal class TinyAsrSession(
             TinyAsrNative.nativePinFast()
             sessionHandle = TinyAsrNative.nativeSessionNew(
                 modelsHandle = loadedModel.handle,
-                langs = langs,
-                startLang = startLang,
+                lang = lang,
                 beam = beam,
                 lowCpu = lowCpu,
             )
             if (sessionHandle == 0L) {
-                Log.e(TAG, "tinyasr_session_new returned 0 for model=${loadedModel.modelId} langs=$langs")
+                Log.e(TAG, "tinyasr_session_new returned 0 for model=${loadedModel.modelId} lang=$lang")
                 if (!cancelled.get()) {
                     onFinished("", SessionStats(0L, 0L, 0f))
                 }
                 return
+            }
+            if (!contextTitle.isNullOrBlank() || !contextDescription.isNullOrBlank() || !contextCaption.isNullOrBlank()) {
+                TinyAsrNative.nativeSessionSetContext(
+                    sessionHandle = sessionHandle,
+                    title = contextTitle,
+                    description = contextDescription,
+                    caption = contextCaption,
+                    score = contextScore,
+                )
             }
 
             while (!cancelled.get()) {
@@ -125,7 +145,7 @@ internal class TinyAsrSession(
                 val finalText = buildFullText().first
                 Log.d(
                     TAG,
-                    "Session finished (${loadedModel.modelId}/$langs): audio=${audioMs}ms busy=${totalBusyMs}ms rtf=${"%.2f".format(rtf)} chars=${finalText.length}",
+                    "Session finished (${loadedModel.modelId}/$lang): audio=${audioMs}ms busy=${totalBusyMs}ms rtf=${"%.2f".format(rtf)} chars=${finalText.length}",
                 )
                 onFinished(finalText, SessionStats(audioMs = audioMs, busyMs = totalBusyMs, realTimeFactor = rtf))
             }
@@ -174,13 +194,6 @@ internal class TinyAsrSession(
                         partialOpen = openBuf.toString()
                         partialTail = tailBuf.toString()
                         changed = true
-                    }
-                    "language" -> {
-                        val lang = obj.optString("lang").ifBlank { null }
-                        if (lang != null) {
-                            activeLang = lang
-                            changed = true
-                        }
                     }
                     "eou" -> {
                         endOfUtterance = obj.optDouble("p", 0.0) > 0.5

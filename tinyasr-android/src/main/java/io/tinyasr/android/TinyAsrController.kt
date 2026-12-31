@@ -1,8 +1,14 @@
 package io.tinyasr.android
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.util.Log
 import io.tinyasr.android.audio.PcmAudioCapture
+import io.tinyasr.android.engine.DeviceSpeechConfig
+import io.tinyasr.android.engine.DeviceSpeechProfile
+import io.tinyasr.android.engine.DeviceSpeechTier
 import io.tinyasr.android.engine.LoadedLidModel
 import io.tinyasr.android.engine.SessionStats
 import io.tinyasr.android.engine.TinyAsrModelsManager
@@ -24,15 +30,31 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+/**
+ * Optional shallow-fusion context biasing hints passed to `tinyasr_session_set_context` for rare words,
+ * names, tags, and custom terms. Common single-token words are filtered automatically using the loaded
+ * model's BPE vocabulary.
+ */
+data class SpeechContextBias(
+    val title: String? = null,
+    val description: String? = null,
+    val caption: String? = null,
+    val score: Float = 0f,
+)
+
 /** Recognition language selection mode. */
 sealed interface SpeechMode {
-    /** Fixed single language (skips loading `tinylid`). */
-    data class Single(val languageCode: String) : SpeechMode
+    /** Fixed single language (fastest, highest reliability on short phrases, skips loading `tinylid`). */
+    data class Single(
+        val languageCode: String,
+        val modelId: String? = null,
+    ) : SpeechMode
 
     /** Automatic language detection using `tinylid` across [allowedLanguages] with full-audio replay. */
     data class Auto(
         val allowedLanguages: List<String> = listOf("en", "fa", "ar"),
         val preferredStartLanguage: String = "en",
+        val preferLastDetectedLanguage: Boolean = true,
     ) : SpeechMode
 }
 
@@ -73,36 +95,54 @@ data class SpeechMetrics(
     val lastBusyMs: Long = 0L,
     val lastRtf: Float = 0f,
     val lastActiveLanguage: String? = null,
+    val deviceConfig: DeviceSpeechConfig? = null,
 )
 
 /**
- * High-level Kotlin controller for live on-device speech-to-text using `tinyasr` and `tinylid`.
+ * High-level, lifecycle-aware Kotlin controller for live on-device speech-to-text using `tinyasr` and `tinylid`.
  *
- * @param manifest Model manifest (defaults to all 15 language packs + VAD + tinylid + tinypar).
+ * Key guarantees:
+ * - Evaluates device RAM and big-core count once on first use and caches the optimal [DeviceSpeechConfig] permanently.
+ * - Lazy-loads models on [startListening] while buffering microphone PCM from byte 0 so opening syllables aren't clipped.
+ * - Automatically unloads models after idle timeout (30 s on High tier, shorter on low-RAM phones), unless overridden.
+ * - Manages transient Android audio focus while recording and cleanly stops dictation if audio focus is lost.
+ * - Immediately cancels, wipes recorded PCM audio from RAM, and unloads models on [onAppBackgrounded] / [release].
+ *
+ * @param manifest Model manifest (defaults to all 37 active packs / 75 languages + VAD + tinylid + tinypar).
  * @param modelSource Where model files are extracted/downloaded from ([AssetModelSource] or [HttpCdnModelSource]).
- * @param beamWidth Full-context beam width (`0` = library default 4, `1` = greedy, `2` = fast beam).
- * @param lowCpu Enables `tinyasr`'s low-CPU scheduling mode for slower devices.
- * @param idleUnloadDelayMs Optional idle timeout in ms to unload models automatically (`0` = manual unload).
+ * @param idleUnloadDelayOverrideMs Optional override for idle timeout in ms (`0` disables auto-unload; `null` uses [DeviceSpeechProfile]).
+ * @param beamWidthOverride Optional override for full-context beam width (`0` = library default 4, `1` = greedy, `2` = fast beam; `null` uses [DeviceSpeechProfile]).
+ * @param lowCpuOverride Optional override for `tinyasr`'s low-CPU scheduling mode (`null` uses [DeviceSpeechProfile]).
  */
 class TinyAsrController(
     context: Context,
     manifest: TinyAsrModelManifest = TinyAsrModelManifest.allLanguages(),
     modelSource: ModelSource = AssetModelSource(context),
-    private val beamWidth: Int = 0,
-    private val lowCpu: Boolean = false,
-    idleUnloadDelayMs: Long = TinyAsrModelsManager.DEFAULT_IDLE_UNLOAD_MS,
+    private val idleUnloadDelayOverrideMs: Long? = null,
+    private val beamWidthOverride: Int? = null,
+    private val lowCpuOverride: Boolean? = null,
 ) {
     private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     val registry = TinyAsrModelRegistry(
         context = appContext,
         manifest = manifest,
         source = modelSource,
     )
-    private val modelsManager = TinyAsrModelsManager(
-        registry = registry,
-        idleUnloadDelayMs = idleUnloadDelayMs,
-    )
+
+    private val deviceConfig: DeviceSpeechConfig by lazy {
+        DeviceSpeechProfile.resolve(appContext)
+    }
+
+    private val modelsManager: TinyAsrModelsManager by lazy {
+        TinyAsrModelsManager(
+            registry = registry,
+            idleUnloadDelayMs = idleUnloadDelayOverrideMs ?: deviceConfig.idleUnloadMs,
+        )
+    }
+
     private val lidClassifier = TinyLidClassifier()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -115,6 +155,7 @@ class TinyAsrController(
     private var activeCapture: PcmAudioCapture? = null
     private var activeSession: TinyAsrSession? = null
     private var activeLidLease: LoadedLidModel? = null
+    private var activeAudioFocusRequest: AudioFocusRequest? = null
     private var startJob: Job? = null
     private var lidJob: Job? = null
 
@@ -123,6 +164,9 @@ class TinyAsrController(
 
     @Volatile
     private var currentMode: SpeechMode = SpeechMode.Single("en")
+
+    @Volatile
+    private var currentContextBias: SpeechContextBias? = null
 
     @Volatile
     private var currentLanguage: String = "en"
@@ -145,6 +189,16 @@ class TinyAsrController(
     @Volatile
     private var onFinalTextCallback: ((String) -> Unit)? = null
 
+    private var lastDetectedLanguage: String?
+        get() = prefs.getString(KEY_LAST_AUTO_LANG, null)
+        set(value) {
+            if (value.isNullOrBlank()) {
+                prefs.edit().remove(KEY_LAST_AUTO_LANG).apply()
+            } else {
+                prefs.edit().putString(KEY_LAST_AUTO_LANG, value).apply()
+            }
+        }
+
     val isActive: Boolean
         get() = _state.value is SpeechState.LoadingModel ||
             _state.value is SpeechState.Listening ||
@@ -157,17 +211,20 @@ class TinyAsrController(
      */
     fun startListening(
         mode: SpeechMode,
+        contextBias: SpeechContextBias? = null,
         onFinalText: ((String) -> Unit)? = null,
     ) {
         if (isActive) {
             stopListening()
             return
         }
+        val cfg = deviceConfig
         modelsManager.cancelIdleUnload()
         cleanupActiveHandles(wipeAudio = true)
 
         val epoch = ++sessionEpoch
         currentMode = mode
+        currentContextBias = contextBias
         onFinalTextCallback = onFinalText
         latestText = ""
         latestStableLen = 0
@@ -175,10 +232,26 @@ class TinyAsrController(
         lidConfirmed = false
 
         val initialLang = when (mode) {
-            is SpeechMode.Single -> TinyAsrModelManifest.normalizeBaseLang(mode.languageCode)
-            is SpeechMode.Auto -> TinyAsrModelManifest.normalizeBaseLang(mode.preferredStartLanguage)
+            is SpeechMode.Single -> mode.languageCode.trim().ifEmpty { "en" }
+            is SpeechMode.Auto -> {
+                val allowedNormalized = mode.allowedLanguages.map { it.trim() }
+                val allowedBases = allowedNormalized.map(TinyAsrModelManifest::normalizeBaseLang)
+                val remembered = if (mode.preferLastDetectedLanguage) lastDetectedLanguage else null
+                if (remembered != null && (
+                        allowedNormalized.isEmpty() ||
+                            allowedNormalized.any { it.equals(remembered, ignoreCase = true) } ||
+                            TinyAsrModelManifest.normalizeBaseLang(remembered) in allowedBases
+                        )
+                ) {
+                    remembered
+                } else {
+                    mode.preferredStartLanguage.trim().ifEmpty { "en" }
+                }
+            }
         }
-        val initialSpec = registry.manifest.asrSpecForLanguage(initialLang)
+        val explicitModelId = (mode as? SpeechMode.Single)?.modelId
+        val initialSpec = explicitModelId?.let { registry.manifest.specById(it) }
+            ?: registry.manifest.asrSpecForLanguage(initialLang)
             ?: registry.manifest.asrSpecForLanguage("en")
         if (initialSpec == null) {
             _state.value = SpeechState.Error("No speech model configured for language '$initialLang'")
@@ -186,6 +259,8 @@ class TinyAsrController(
         }
         currentLanguage = initialLang
         currentModelId = initialSpec.id
+
+        requestTransientAudioFocus(epoch)
 
         val capture = PcmAudioCapture()
         if (!capture.start { level ->
@@ -196,6 +271,7 @@ class TinyAsrController(
                 }
             }
         ) {
+            abandonAudioFocus()
             capture.wipe()
             _state.value = SpeechState.Error("Unable to open microphone")
             return
@@ -206,14 +282,15 @@ class TinyAsrController(
         startJob = scope.launch {
             try {
                 if (mode is SpeechMode.Auto) {
-                    val lid = modelsManager.acquireLid()
+                    val lidThreads = if (cfg.tier == DeviceSpeechTier.High) 2 else 1
+                    val lid = modelsManager.acquireLid(threads = lidThreads)
                     if (epoch != sessionEpoch) {
                         modelsManager.releaseLid(lid)
                         return@launch
                     }
                     activeLidLease = lid
                     refreshMetrics()
-                    launchAutoDetectLoop(epoch, capture, lid, mode)
+                    launchAutoDetectLoop(epoch, capture, lid, mode, cfg)
                 }
 
                 startOrSwitchAsrSession(
@@ -221,6 +298,8 @@ class TinyAsrController(
                     capture = capture,
                     langCode = initialLang,
                     isAuto = mode is SpeechMode.Auto,
+                    cfg = cfg,
+                    explicitModelId = explicitModelId,
                 )
             } catch (t: Throwable) {
                 if (epoch != sessionEpoch) return@launch
@@ -250,12 +329,14 @@ class TinyAsrController(
             return
         }
         capture.stop()
+        abandonAudioFocus()
         lidJob?.cancel()
         lidJob = null
 
         val session = activeSession
         val mode = currentMode
         val lid = activeLidLease
+        val cfg = deviceConfig
 
         _state.value = SpeechState.Finalizing(text = latestText, activeLanguage = currentLanguage)
 
@@ -267,21 +348,35 @@ class TinyAsrController(
                     pcm16 = pcm,
                     allowedLanguages = mode.allowedLanguages,
                     minSpeechMs = 500,
+                    maxSpeechMs = cfg.maxLidSpeechMs,
                     minConfidenceOverride = 0.60f,
                 )
                 if (epoch != sessionEpoch) return@launch
-                if (verdict != null && verdict.isConfident && verdict.language != currentLanguage) {
-                    try {
-                        startOrSwitchAsrSession(
-                            epoch = epoch,
-                            capture = capture,
-                            langCode = verdict.language,
-                            isAuto = true,
-                            finishImmediately = true,
-                        )
-                        return@launch
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "Final language switch failed, finishing current session", t)
+                if (verdict != null) {
+                    Log.d(
+                        TAG,
+                        "Final language verdict: lang=${verdict.language} p=${"%.2f".format(verdict.probability)} " +
+                            "norm=${"%.2f".format(verdict.normalizedProbability)} sure=${verdict.isConfident} " +
+                            "speech=${verdict.speechMs}ms in ${verdict.inferenceMs}ms [${verdict.scoresSummary}]",
+                    )
+                }
+                if (verdict != null && verdict.isConfident) {
+                    lastDetectedLanguage = verdict.language
+                    if (!verdict.language.equals(currentLanguage, ignoreCase = true)) {
+                        Log.d(TAG, "Final language switch $currentLanguage -> ${verdict.language}")
+                        try {
+                            startOrSwitchAsrSession(
+                                epoch = epoch,
+                                capture = capture,
+                                langCode = verdict.language,
+                                isAuto = true,
+                                cfg = cfg,
+                                finishImmediately = true,
+                            )
+                            return@launch
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "Final language switch failed, finishing current session", t)
+                        }
                     }
                 }
                 finishCurrentSessionOrComplete(epoch, session)
@@ -301,11 +396,25 @@ class TinyAsrController(
     }
 
     /** Cancels active recording, wipes PCM audio, and frees all loaded native models immediately. */
-    fun release() {
+    fun onAppBackgrounded() {
         sessionEpoch++
         cleanupActiveHandles(wipeAudio = true)
         modelsManager.unloadAll()
         _state.value = SpeechState.Idle
+        refreshMetrics()
+    }
+
+    /** Alias for [onAppBackgrounded]: cancels active recording, wipes PCM audio, and frees all native models. */
+    fun release() {
+        onAppBackgrounded()
+    }
+
+    /** Unloads all currently loaded native models immediately (cancelling any active session first). */
+    fun unloadModelsNow() {
+        if (isActive) {
+            cancelListening()
+        }
+        modelsManager.unloadAll()
         refreshMetrics()
     }
 
@@ -322,9 +431,13 @@ class TinyAsrController(
         capture: PcmAudioCapture,
         langCode: String,
         isAuto: Boolean,
+        cfg: DeviceSpeechConfig,
         finishImmediately: Boolean = false,
+        explicitModelId: String? = null,
     ) {
-        val spec = registry.manifest.asrSpecForLanguage(langCode) ?: return
+        val spec = explicitModelId?.let { registry.manifest.specById(it) }
+            ?: registry.manifest.asrSpecForLanguage(langCode)
+            ?: return
         activeSession?.cancel()
         activeSession = null
 
@@ -341,25 +454,31 @@ class TinyAsrController(
         }
         refreshMetrics()
 
+        val baseLang = TinyAsrModelManifest.normalizeBaseLang(langCode)
         val effectiveLang = loaded.languages.firstOrNull {
-            TinyAsrModelManifest.normalizeBaseLang(it) == langCode
+            it.equals(langCode, ignoreCase = true)
+        } ?: loaded.languages.firstOrNull {
+            TinyAsrModelManifest.normalizeBaseLang(it) == baseLang
         } ?: langCode
 
+        val bias = currentContextBias
         val session = TinyAsrSession(
             modelsManager = modelsManager,
             loadedModel = loaded,
             capture = capture,
-            langs = effectiveLang,
-            startLang = effectiveLang,
-            beam = beamWidth,
-            lowCpu = lowCpu,
+            lang = effectiveLang,
+            beam = beamWidthOverride ?: cfg.beamWidth,
+            lowCpu = lowCpuOverride ?: cfg.lowCpu,
+            contextTitle = bias?.title,
+            contextDescription = bias?.description,
+            contextCaption = bias?.caption,
+            contextScore = bias?.score ?: 0f,
             onUpdate = { update ->
                 scope.launch {
                     if (epoch != sessionEpoch) return@launch
                     latestText = update.fullText
                     latestStableLen = update.stableLength
-                    val lang = update.activeLanguage?.let(TinyAsrModelManifest::normalizeBaseLang)
-                        ?: currentLanguage
+                    val lang = update.activeLanguage ?: currentLanguage
                     currentLanguage = lang
                     if (_state.value !is SpeechState.Finalizing) {
                         _state.value = SpeechState.Listening(
@@ -386,14 +505,14 @@ class TinyAsrController(
 
         activeSession = session
         if (finishImmediately || capture.isStopped()) {
-            _state.value = SpeechState.Finalizing(text = latestText, activeLanguage = langCode)
+            _state.value = SpeechState.Finalizing(text = latestText, activeLanguage = effectiveLang)
             session.requestFinish()
         } else {
             _state.value = SpeechState.Listening(
                 text = latestText,
                 stableLength = latestStableLen,
                 level = latestLevel,
-                activeLanguage = langCode,
+                activeLanguage = effectiveLang,
                 isAutoDetect = isAuto,
             )
         }
@@ -405,6 +524,7 @@ class TinyAsrController(
         capture: PcmAudioCapture,
         lid: LoadedLidModel,
         mode: SpeechMode.Auto,
+        cfg: DeviceSpeechConfig,
     ) {
         lidJob?.cancel()
         lidJob = scope.launch {
@@ -412,6 +532,8 @@ class TinyAsrController(
             var nextStepIndex = 0
             var prevSpeechMs = 0
             var lastAnsweredSpeechMs = 0
+            var lastConfidentLang: String? = null
+            var consecutiveConfidentHits = 0
 
             while (isActive && epoch == sessionEpoch && !capture.isStopped()) {
                 delay(LID_TICK_MS)
@@ -422,7 +544,7 @@ class TinyAsrController(
                 lastCheckedBytes = currentSize
 
                 val pcm = capture.copyRange(0, currentSize)
-                val speechMs = lidClassifier.measureSpeechMs(pcm)
+                val speechMs = lidClassifier.measureSpeechMs(lid, pcm, maxSpeechMs = cfg.maxLidSpeechMs)
                 if (epoch != sessionEpoch || capture.isStopped()) break
 
                 val reachedStep = nextStepIndex < TinyLidClassifier.STEP_THRESHOLDS_MS.size &&
@@ -439,6 +561,7 @@ class TinyAsrController(
                     pcm16 = pcm,
                     allowedLanguages = mode.allowedLanguages,
                     minSpeechMs = 1_000,
+                    maxSpeechMs = cfg.maxLidSpeechMs,
                 )
                 if (epoch != sessionEpoch || capture.isStopped() || verdict == null) continue
 
@@ -452,31 +575,89 @@ class TinyAsrController(
                 Log.d(
                     TAG,
                     "tinylid verdict: lang=${verdict.language} p=${"%.2f".format(verdict.probability)} " +
-                        "sure=${verdict.isConfident} speech=${verdict.speechMs}ms in ${verdict.inferenceMs}ms",
+                        "norm=${"%.2f".format(verdict.normalizedProbability)} sure=${verdict.isConfident} " +
+                        "speech=${verdict.speechMs}ms in ${verdict.inferenceMs}ms [${verdict.scoresSummary}]",
                 )
 
-                if (!verdict.isConfident) continue
-                if (verdict.language == currentLanguage) {
-                    lidConfirmed = true
-                    continue
-                }
-                if (lidConfirmed && verdict.probability < TinyLidClassifier.SWITCH_CONFIRMED_THRESHOLD) {
-                    continue
-                }
-                lidConfirmed = true
-                Log.d(TAG, "Auto-detect switching $currentLanguage -> ${verdict.language} and replaying audio")
-                try {
-                    startOrSwitchAsrSession(
-                        epoch = epoch,
-                        capture = capture,
-                        langCode = verdict.language,
-                        isAuto = true,
-                    )
-                } catch (t: Throwable) {
-                    Log.e(TAG, "Auto-detect model switch failed", t)
+                if (verdict.isConfident) {
+                    if (verdict.language == lastConfidentLang) {
+                        consecutiveConfidentHits++
+                    } else {
+                        lastConfidentLang = verdict.language
+                        consecutiveConfidentHits = 1
+                    }
+
+                    val effectiveConfidence = maxOf(verdict.probability, verdict.normalizedProbability)
+                    if (verdict.language.equals(currentLanguage, ignoreCase = true)) {
+                        lidConfirmed = true
+                        lastDetectedLanguage = verdict.language
+                    } else if (!lidConfirmed || effectiveConfidence >= TinyLidClassifier.SWITCH_CONFIRMED_THRESHOLD) {
+                        lidConfirmed = true
+                        lastDetectedLanguage = verdict.language
+                        Log.d(TAG, "Auto-detect switching $currentLanguage -> ${verdict.language} and replaying audio")
+                        try {
+                            startOrSwitchAsrSession(
+                                epoch = epoch,
+                                capture = capture,
+                                langCode = verdict.language,
+                                isAuto = true,
+                                cfg = cfg,
+                            )
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "Auto-detect model switch failed", t)
+                        }
+                    }
+
+                    val stronglyLocked = (verdict.probability >= 0.85f && verdict.speechMs >= 2_000) ||
+                        consecutiveConfidentHits >= 2 ||
+                        verdict.speechMs >= cfg.maxLidSpeechMs
+                    if (lidConfirmed && stronglyLocked) {
+                        Log.d(TAG, "Auto-detect locked on $currentLanguage; stopping further language checks")
+                        if (cfg.unloadLidAfterConfirm) {
+                            releaseActiveLidLease()
+                            modelsManager.unloadLidOnly()
+                            refreshMetrics()
+                        }
+                        break
+                    }
+                } else if (verdict.speechMs >= cfg.maxLidSpeechMs) {
+                    break
                 }
             }
         }
+    }
+
+    private fun requestTransientAudioFocus(epoch: Int) {
+        val am = audioManager ?: return
+        abandonAudioFocus()
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            .setOnAudioFocusChangeListener { focusChange ->
+                if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
+                    focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                ) {
+                    scope.launch {
+                        if (epoch == sessionEpoch && isActive) {
+                            Log.d(TAG, "Audio focus lost ($focusChange); stopping dictation cleanly")
+                            stopListening()
+                        }
+                    }
+                }
+            }
+            .build()
+        activeAudioFocusRequest = request
+        runCatching { am.requestAudioFocus(request) }
+    }
+
+    private fun abandonAudioFocus() {
+        val req = activeAudioFocusRequest ?: return
+        activeAudioFocusRequest = null
+        runCatching { audioManager?.abandonAudioFocusRequest(req) }
     }
 
     private fun completeSession(epoch: Int, finalText: String, stats: SessionStats?) {
@@ -495,9 +676,17 @@ class TinyAsrController(
                 lastBusyMs = stats?.busyMs ?: it.lastBusyMs,
                 lastRtf = stats?.realTimeFactor ?: it.lastRtf,
                 lastActiveLanguage = currentLanguage,
+                deviceConfig = deviceConfig,
             )
         }
         callback?.invoke(finalText.trim())
+    }
+
+    private fun releaseActiveLidLease() {
+        activeLidLease?.let { lid ->
+            modelsManager.releaseLid(lid)
+        }
+        activeLidLease = null
     }
 
     private fun cleanupActiveHandles(wipeAudio: Boolean) {
@@ -509,10 +698,8 @@ class TinyAsrController(
         activeSession?.cancel()
         activeSession = null
 
-        activeLidLease?.let { lid ->
-            modelsManager.releaseLid(lid)
-        }
-        activeLidLease = null
+        releaseActiveLidLease()
+        abandonAudioFocus()
 
         val cap = activeCapture
         activeCapture = null
@@ -530,12 +717,15 @@ class TinyAsrController(
                 lastAsrLoadMs = modelsManager.lastAsrLoadMs,
                 lastLidLoadMs = modelsManager.lastLidLoadMs,
                 lastActiveLanguage = currentLanguage,
+                deviceConfig = deviceConfig,
             )
         }
     }
 
     companion object {
         private const val TAG = "TinyAsrController"
+        private const val PREFS_NAME = "tinyasr_controller_prefs"
+        private const val KEY_LAST_AUTO_LANG = "last_auto_lang"
         private const val LID_TICK_MS = 700L
         private const val LID_MIN_NEW_BYTES = 500 * PcmAudioCapture.BYTES_PER_MS
     }

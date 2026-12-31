@@ -15,6 +15,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+/** Ref-counted native handle lease for a loaded ASR model. */
 class LoadedAsrModel internal constructor(
     val modelId: String,
     val handle: Long,
@@ -23,6 +24,7 @@ class LoadedAsrModel internal constructor(
     val loadTimeMs: Long,
 )
 
+/** Ref-counted native handle lease for a loaded language-identification model. */
 class LoadedLidModel internal constructor(
     val handle: Long,
     val languages: List<String>,
@@ -31,9 +33,10 @@ class LoadedLidModel internal constructor(
 
 /**
  * Owns native `tinyasr` and `tinylid` model lifecycles:
- * - Keeps at most one ASR model in RAM at a time.
- * - Reference-counts active sessions so models are never freed while in use.
- * - Automatically unloads idle models after [idleUnloadDelayMs].
+ * - Keeps at most **one** ASR model in memory at a time (unloads previous before loading next).
+ * - Reference-counts active sessions so models are never freed while still in use.
+ * - Automatically unloads idle models after [idleUnloadDelayMs] (default 30 seconds).
+ * - Supports immediate full unload via [unloadAll] when the app is backgrounded or closed.
  */
 class TinyAsrModelsManager(
     val registry: TinyAsrModelRegistry,
@@ -120,7 +123,7 @@ class TinyAsrModelsManager(
             val loadMs = SystemClock.elapsedRealtime() - t0
             if (handle == 0L) {
                 val reason = errOut[0] ?: "unknown native load error"
-                Log.e(TAG, "tinyasr_load rejected ${spec.id}: $reason")
+                Log.e(TAG, "tinyasr_load_file rejected ${spec.id}: $reason")
                 asrFile.delete()
                 throw IOException("Failed to load ASR model ${spec.id}: $reason")
             }
@@ -164,7 +167,7 @@ class TinyAsrModelsManager(
         }
     }
 
-    suspend fun acquireLid(): LoadedLidModel = loadMutex.withLock {
+    suspend fun acquireLid(threads: Int = 2): LoadedLidModel = loadMutex.withLock {
         cancelIdleUnload()
         synchronized(stateLock) {
             val existing = currentLid
@@ -174,6 +177,8 @@ class TinyAsrModelsManager(
             }
         }
 
+        val vadSpec = registry.manifest.specById(registry.manifest.vadModelId)
+        val vadFile = vadSpec?.let { registry.ensureReady(it.id) }
         val lidSpec = registry.manifest.specById(registry.manifest.lidModelId)
             ?: throw IOException("tinylid spec missing from manifest")
         val lidFile = registry.ensureReady(lidSpec.id)
@@ -181,7 +186,12 @@ class TinyAsrModelsManager(
         val loaded = withContext(Dispatchers.IO) {
             TinyLidNative.ensureLoaded()
             val t0 = SystemClock.elapsedRealtime()
-            val handle = TinyLidNative.nativeLoadFile(lidFile.absolutePath)
+            val clampedThreads = threads.coerceIn(1, 2)
+            val handle = TinyLidNative.nativeLoadFile(
+                modelPath = lidFile.absolutePath,
+                vadPath = vadFile?.absolutePath,
+                threads = clampedThreads,
+            )
             val loadMs = SystemClock.elapsedRealtime() - t0
             if (handle == 0L) {
                 lidFile.delete()
@@ -189,7 +199,10 @@ class TinyAsrModelsManager(
             }
             val langs = TinyLidNative.nativeLanguages(handle)?.toList().orEmpty()
             lastLidLoadMs = loadMs
-            Log.d(TAG, "Loaded tinylid (${langs.size} classes) in ${loadMs}ms")
+            Log.d(
+                TAG,
+                "Loaded tinylid (${langs.size} classes, vad=${vadFile != null}, threads=$clampedThreads) in ${loadMs}ms",
+            )
             LoadedLidModel(handle = handle, languages = langs, loadTimeMs = loadMs)
         }
 
@@ -256,6 +269,10 @@ class TinyAsrModelsManager(
         }
     }
 
+    fun unloadLidOnly() {
+        retireCurrentLid()
+    }
+
     fun unloadAll() {
         cancelIdleUnload()
         retireCurrentAsr()
@@ -264,6 +281,6 @@ class TinyAsrModelsManager(
 
     companion object {
         private const val TAG = "TinyAsrModelsManager"
-        const val DEFAULT_IDLE_UNLOAD_MS = 0L
+        const val DEFAULT_IDLE_UNLOAD_MS = 30_000L
     }
 }

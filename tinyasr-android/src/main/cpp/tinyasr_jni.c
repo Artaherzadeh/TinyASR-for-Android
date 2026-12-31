@@ -1,7 +1,5 @@
 #define _GNU_SOURCE
 #include <android/log.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <jni.h>
 #include <pthread.h>
 #include <sched.h>
@@ -9,8 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -19,68 +15,6 @@
 #define LOG_TAG "TinyAsrNative"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
-
-typedef struct {
-    const uint8_t *data;
-    size_t len;
-    int is_mmap;
-} MappedFile;
-
-static int map_file_readonly(const char *path, MappedFile *out) {
-    memset(out, 0, sizeof(*out));
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        LOGE("open(%s) failed: errno=%d", path, errno);
-        return 0;
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
-        LOGE("fstat(%s) invalid size: errno=%d", path, errno);
-        close(fd);
-        return 0;
-    }
-    size_t len = (size_t) st.st_size;
-    void *mapped = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (mapped != MAP_FAILED) {
-        close(fd);
-        out->data = (const uint8_t *) mapped;
-        out->len = len;
-        out->is_mmap = 1;
-        return 1;
-    }
-    uint8_t *buf = (uint8_t *) malloc(len);
-    if (buf == NULL) {
-        close(fd);
-        return 0;
-    }
-    size_t total = 0;
-    while (total < len) {
-        ssize_t r = read(fd, buf + total, len - total);
-        if (r <= 0) {
-            free(buf);
-            close(fd);
-            return 0;
-        }
-        total += (size_t) r;
-    }
-    close(fd);
-    out->data = buf;
-    out->len = len;
-    out->is_mmap = 0;
-    return 1;
-}
-
-static void unmap_file(MappedFile *f) {
-    if (f->data == NULL) return;
-    if (f->is_mmap) {
-        munmap((void *) f->data, f->len);
-    } else {
-        free((void *) f->data);
-    }
-    f->data = NULL;
-    f->len = 0;
-    f->is_mmap = 0;
-}
 
 static double monotonic_seconds(void) {
     struct timespec ts;
@@ -153,6 +87,12 @@ Java_io_tinyasr_android_jni_TinyAsrNative_nativeVersion(JNIEnv *env, jclass claz
     return (jint) tinyasr_version();
 }
 
+JNIEXPORT jint JNICALL
+Java_io_tinyasr_android_jni_TinyAsrNative_nativeBigCoreCount(JNIEnv *env, jclass clazz) {
+    init_core_topology();
+    return (jint) (g_pin_cores > 0 ? g_pin_cores : g_threads);
+}
+
 JNIEXPORT void JNICALL
 Java_io_tinyasr_android_jni_TinyAsrNative_nativePinFast(JNIEnv *env, jclass clazz) {
     init_core_topology();
@@ -178,32 +118,20 @@ Java_io_tinyasr_android_jni_TinyAsrNative_nativeLoad(
         return 0;
     }
 
-    MappedFile asr_file;
-    MappedFile vad_file;
-    int ok_asr = map_file_readonly(asr_p, &asr_file);
-    int ok_vad = ok_asr ? map_file_readonly(vad_p, &vad_file) : 0;
+    char err[256] = {0};
+    tinyasr_models *models = tinyasr_load_file(asr_p, vad_p, err, sizeof(err));
 
     (*env)->ReleaseStringUTFChars(env, asrPath, asr_p);
     (*env)->ReleaseStringUTFChars(env, vadPath, vad_p);
 
-    tinyasr_models *models = NULL;
-    char err[256] = {0};
-
-    if (ok_asr && ok_vad) {
-        models = tinyasr_load(asr_file.data, asr_file.len, vad_file.data, vad_file.len, err, sizeof(err));
-        if (models == NULL) {
-            LOGE("tinyasr_load failed: %s", err);
-        } else {
-            init_core_topology();
-            tinyasr_set_threads(models, (uint32_t) g_threads);
-            LOGD("tinyasr loaded (%d thread(s), pinned %d/%d cores)", g_threads, g_pin_cores, g_all_cores);
-        }
+    if (models == NULL) {
+        LOGE("tinyasr_load_file failed: %s", err);
     } else {
-        snprintf(err, sizeof(err), "Failed to read model or VAD file");
+        init_core_topology();
+        tinyasr_set_threads(models, (uint32_t) g_threads);
+        LOGD("tinyasr v%u loaded (%d thread(s), pinned %d/%d cores)",
+             tinyasr_version(), g_threads, g_pin_cores, g_all_cores);
     }
-
-    unmap_file(&asr_file);
-    unmap_file(&vad_file);
 
     if (models == NULL && errOut != NULL && (*env)->GetArrayLength(env, errOut) > 0) {
         jstring errStr = (*env)->NewStringUTF(env, err);
@@ -229,17 +157,13 @@ Java_io_tinyasr_android_jni_TinyAsrNative_nativeSetPara(
     }
     const char *p = (*env)->GetStringUTFChars(env, paraPath, NULL);
     if (p == NULL) return JNI_FALSE;
-    MappedFile para_file;
-    int ok = map_file_readonly(p, &para_file);
-    (*env)->ReleaseStringUTFChars(env, paraPath, p);
-    if (!ok) return JNI_FALSE;
 
     char err[256] = {0};
-    int res = tinyasr_set_para(m, para_file.data, para_file.len, err, sizeof(err));
+    int res = tinyasr_set_para_file(m, p, err, sizeof(err));
+    (*env)->ReleaseStringUTFChars(env, paraPath, p);
     if (!res) {
-        LOGE("tinyasr_set_para failed: %s", err);
+        LOGE("tinyasr_set_para_file failed: %s", err);
     }
-    unmap_file(&para_file);
     return res != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -276,24 +200,52 @@ Java_io_tinyasr_android_jni_TinyAsrNative_nativeSessionNew(
     JNIEnv *env,
     jclass clazz,
     jlong modelsHandle,
-    jstring langs,
-    jstring startLang,
+    jstring lang,
     jint beam,
     jboolean lowCpu
 ) {
-    const char *l = langs != NULL ? (*env)->GetStringUTFChars(env, langs, NULL) : NULL;
-    const char *sl = startLang != NULL ? (*env)->GetStringUTFChars(env, startLang, NULL) : NULL;
+    const char *l = lang != NULL ? (*env)->GetStringUTFChars(env, lang, NULL) : NULL;
+    char err[256] = {0};
     tinyasr_session *session = tinyasr_session_new(
         (const tinyasr_models *) (intptr_t) modelsHandle,
         l,
-        sl,
         monotonic_seconds,
         (uint32_t) beam,
-        lowCpu ? 1 : 0
+        lowCpu ? 1 : 0,
+        err,
+        sizeof(err)
     );
-    if (l != NULL) (*env)->ReleaseStringUTFChars(env, langs, l);
-    if (sl != NULL) (*env)->ReleaseStringUTFChars(env, startLang, sl);
+    if (l != NULL) (*env)->ReleaseStringUTFChars(env, lang, l);
+    if (session == NULL && err[0] != '\0') {
+        LOGE("tinyasr_session_new failed: %s", err);
+    }
     return (jlong) (intptr_t) session;
+}
+
+JNIEXPORT void JNICALL
+Java_io_tinyasr_android_jni_TinyAsrNative_nativeSessionSetContext(
+    JNIEnv *env,
+    jclass clazz,
+    jlong sessionHandle,
+    jstring title,
+    jstring description,
+    jstring caption,
+    jfloat score
+) {
+    if (sessionHandle == 0) return;
+    const char *t = title != NULL ? (*env)->GetStringUTFChars(env, title, NULL) : NULL;
+    const char *d = description != NULL ? (*env)->GetStringUTFChars(env, description, NULL) : NULL;
+    const char *c = caption != NULL ? (*env)->GetStringUTFChars(env, caption, NULL) : NULL;
+    tinyasr_session_set_context(
+        (tinyasr_session *) (intptr_t) sessionHandle,
+        t,
+        d,
+        c,
+        (float) score
+    );
+    if (t != NULL) (*env)->ReleaseStringUTFChars(env, title, t);
+    if (d != NULL) (*env)->ReleaseStringUTFChars(env, description, d);
+    if (c != NULL) (*env)->ReleaseStringUTFChars(env, caption, c);
 }
 
 JNIEXPORT jbyteArray JNICALL

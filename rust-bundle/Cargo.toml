@@ -4,8 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Single static archive bundling tinyasr and tinylid so there is only one copy of
-# core / alloc / std, one allocator, and one panic runtime in the Android JNI .so.
+# Single static archive exporting both the tinyasr and tinylid C APIs (both built inside the
+# single tinyasr crate) so there is only one copy of core / alloc / std, one allocator, and
+# one panic runtime in the Android JNI .so.
 [workspace]
 
 [lib]
@@ -13,9 +14,8 @@ crate-type = ["staticlib"]
 path = "src/lib.rs"
 
 [dependencies]
-# Point to upstream git repos (or swap to local `path = "../tinyasr"` checkouts / git submodules).
+# Point to the upstream tinyasr repo (which includes tinylid), or swap to a local `path = "..."` checkout.
 tinyasr = { git = "https://github.com/dkaraush/tinyasr", default-features = false, features = ["std", "c-api"] }
-tinylid = { git = "https://github.com/dkaraush/tinylid", default-features = false, features = ["std", "c-api"] }
 
 [profile.release]
 opt-level = 3

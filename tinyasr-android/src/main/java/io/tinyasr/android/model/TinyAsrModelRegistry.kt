@@ -16,7 +16,11 @@ import java.net.URL
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -35,7 +39,8 @@ interface ModelSource {
 
 /**
  * Extracts model files bundled in Android `assets/`.
- * Handles both raw uncompressed assets and gzip-compressed streams via magic-byte detection.
+ * Handles both raw uncompressed assets (when AGP auto-decompresses `.gz` assets) and gzip-compressed
+ * streams transparently via magic-byte detection.
  */
 class AssetModelSource(context: Context) : ModelSource {
     private val appContext = context.applicationContext
@@ -82,12 +87,15 @@ class AssetModelSource(context: Context) : ModelSource {
 }
 
 /**
- * HTTPS / CDN model source: streams `.gz` or raw model files over HTTPS, optionally verifies SHA-256,
- * and atomically writes to [targetFile].
+ * HTTPS / CDN model source: streams `.gz` or raw model files over HTTPS, optionally attaches
+ * per-request headers (with automatic one-shot retry using the server's `Date` header on HTTP 403
+ * clock-skew rejection and safe manual redirect handling that strips custom headers across hops),
+ * verifies SHA-256, and atomically writes to [targetFile].
  */
 class HttpCdnModelSource(
     private val connectTimeoutMs: Int = 15_000,
-    private val readTimeoutMs: Int = 30_000,
+    private val readTimeoutMs: Int = 60_000,
+    private val headersProvider: suspend (url: URL, serverTimestampSec: Long?) -> Map<String, String> = { _, _ -> emptyMap() },
 ) : ModelSource {
     override suspend fun acquire(
         spec: TinyAsrModelSpec,
@@ -96,32 +104,79 @@ class HttpCdnModelSource(
     ) = withContext(Dispatchers.IO) {
         val urlStr = spec.downloadUrl
             ?: throw IOException("Model ${spec.id} has no downloadUrl configured")
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = connectTimeoutMs
-            readTimeout = readTimeoutMs
-            requestMethod = "GET"
-            instanceFollowRedirects = true
-        }
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                throw IOException("HTTP $code downloading ${spec.id} from $urlStr")
+        var currentUrl = URL(urlStr)
+        var sendCustomHeaders = true
+        var serverTimestampSec: Long? = null
+        var clockSkewRetried = false
+        var redirects = 0
+
+        while (true) {
+            val headers = if (sendCustomHeaders) headersProvider(currentUrl, serverTimestampSec) else emptyMap()
+            val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                requestMethod = "GET"
+                // Handle redirects manually so custom auth headers are never forwarded to third-party storage hosts.
+                instanceFollowRedirects = false
+                // Keep raw .gz transfer bytes intact so SHA-256 matches and GZIPInputStream decodes locally.
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("User-Agent", "TinyASR-Android/1.0")
+                headers.forEach { (key, value) -> setRequestProperty(key, value) }
             }
-            conn.inputStream.use { raw ->
-                writeAtomicallyDetectingGzip(
-                    inputStream = raw,
-                    targetFile = targetFile,
-                    expectedSha256 = spec.sha256,
-                    totalExpectedBytes = spec.uncompressedBytes,
-                    onProgress = onProgress,
-                )
+            val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+                if (cause is CancellationException) {
+                    runCatching { conn.disconnect() }
+                }
             }
-        } finally {
-            conn.disconnect()
+            try {
+                val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_FORBIDDEN && sendCustomHeaders && !clockSkewRetried) {
+                    val serverDateMs = conn.date
+                    if (serverDateMs > 0L) {
+                        clockSkewRetried = true
+                        serverTimestampSec = serverDateMs / 1000L
+                        continue
+                    }
+                }
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val location = conn.getHeaderField("Location")
+                        ?: throw IOException("HTTP $code redirect missing Location for ${spec.id}")
+                    if (++redirects > 3) {
+                        throw IOException("Too many redirects downloading ${spec.id}")
+                    }
+                    currentUrl = URL(currentUrl, location)
+                    sendCustomHeaders = false
+                    continue
+                }
+                if (code !in 200..299) {
+                    throw IOException("HTTP $code downloading ${spec.id} from $currentUrl")
+                }
+                val job = currentCoroutineContext().job
+                conn.inputStream.use { raw ->
+                    writeAtomicallyDetectingGzip(
+                        inputStream = raw,
+                        targetFile = targetFile,
+                        expectedSha256 = spec.sha256,
+                        totalExpectedBytes = spec.uncompressedBytes,
+                        onProgress = { written, total ->
+                            if (!job.isActive) throw CancellationException("Model download cancelled")
+                            onProgress(written, total)
+                        },
+                    )
+                }
+                currentCoroutineContext().ensureActive()
+                return@withContext
+            } finally {
+                cancelHandle.dispose()
+                conn.disconnect()
+            }
         }
     }
 }
 
+/**
+ * Tries [primary] first and falls back to [fallback] (useful during migration from bundled assets to CDN).
+ */
 class FallbackModelSource(
     private val primary: ModelSource,
     private val fallback: ModelSource,
@@ -142,7 +197,7 @@ class FallbackModelSource(
 
 /**
  * Manages extracted/downloaded model files in `filesDir/tinyasr/` with atomic installation,
- * library version checks, and clean deletion.
+ * size and library version checks, and clean deletion.
  */
 class TinyAsrModelRegistry(
     context: Context,
@@ -159,10 +214,12 @@ class TinyAsrModelRegistry(
 
     fun fileFor(spec: TinyAsrModelSpec): File = File(storageDir, spec.fileName)
 
+    private fun isFileValidForSpec(file: File, spec: TinyAsrModelSpec): Boolean =
+        file.isFile && if (spec.uncompressedBytes > 0L) file.length() == spec.uncompressedBytes else file.length() > 0L
+
     fun isInstalled(modelId: String): Boolean {
         val spec = manifest.specById(modelId) ?: return false
-        val f = fileFor(spec)
-        return f.isFile && f.length() > 0L
+        return isFileValidForSpec(fileFor(spec), spec)
     }
 
     fun installedSizeBytes(modelId: String): Long {
@@ -193,11 +250,11 @@ class TinyAsrModelRegistry(
             throw IOException("Model ${spec.id} requires tinyasr version >= ${spec.minLibVersion}")
         }
         val target = fileFor(spec)
-        if (target.isFile && target.length() > 0L) {
+        if (isFileValidForSpec(target, spec)) {
             return target
         }
         return mutexFor(modelId).withLock {
-            if (target.isFile && target.length() > 0L) {
+            if (isFileValidForSpec(target, spec)) {
                 return@withLock target
             }
             storageDir.mkdirs()
@@ -267,7 +324,7 @@ private fun writeAtomicallyDetectingGzip(
                 out.flush()
             }
         }
-        if (digest != null && !expectedSha256.isNullOrBlank()) {
+        if (isGzip && digest != null && !expectedSha256.isNullOrBlank()) {
             val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
             if (!actualHex.equals(expectedSha256.trim(), ignoreCase = true)) {
                 throw IOException("SHA-256 mismatch for ${targetFile.name}: expected $expectedSha256, got $actualHex")
